@@ -1,0 +1,10 @@
+name = "gol-fire"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+
+[triggers]
+crons = ["*/2 * * * *"]
+
+[[kv_namespaces]]
+binding = "ESTADO"
+id = "9d24d9beea4e4bf6bb37b345c5d57de1"
