@@ -2,9 +2,8 @@
 //
 // Critério 📝 PRÉ-LIVE, EMPATES COM GOL:
 // - cerca de 1 hora antes do jogo;
-// - nos últimos 10 jogos gerais de cada time, os 3 empates mais recentes
-//   de cada um precisam ser todos empates com gol (nenhum 0-0);
-// - time com menos de 3 empates nos últimos 10 fica fora;
+// - os 3 empates mais recentes de cada time no total (sem limite de
+//   jogos atrás) precisam ser todos empates com gol (nenhum 0-0);
 // - acerto = sair pelo menos 1 gol no jogo; erro = terminar 0-0.
 //
 // Critério 🔥 GOL CEDO, PLACAR RARO:
@@ -53,8 +52,8 @@ export default {
         'Gol fire — checador das notificações 🔥 e 📝\n' +
         '🔥 gol até o minuto 10; placar exato no máximo 2/10 nos últimos 10 ' +
         'de quem levou e 0/10 nos últimos 10 de quem fez.\n' +
-        '📝 cerca de 1h antes: nos últimos 10 jogos gerais de cada time, ' +
-        'os 3 empates mais recentes de cada um sem nenhum 0-0.\n' +
+        '📝 cerca de 1h antes: os 3 empates mais recentes de cada time ' +
+        'no total, sem nenhum 0-0.\n' +
         'Rotas: /teste, /status, /rodar, /debug.'
       );
     } catch (e) {
@@ -87,6 +86,7 @@ function estadoZerado(preservado = {}) {
     avaliacoesPreLive: [],
     aguardandoNotificacaoPreLive: {}, // passou no 📝, esperando a janela de ~1h
     avaliadosPreLive: {},
+    versaoCriterioPreLive: 'empates-total-v1',
     cacheTimes: {}, // resultados recentes por time (pr_1), p/ não repetir busca
     chatId: preservado.chatId || null,
     baseFeedOk: preservado.baseFeedOk || null,
@@ -126,6 +126,13 @@ async function carregarEstado(env) {
   estado.avaliacoesPreLive = Array.isArray(estado.avaliacoesPreLive) ? estado.avaliacoesPreLive : [];
   estado.aguardandoNotificacaoPreLive = estado.aguardandoNotificacaoPreLive || {};
   estado.avaliadosPreLive = estado.avaliadosPreLive || {};
+  if (estado.versaoCriterioPreLive !== 'empates-total-v1') {
+    // Critério 📝 mudou p/ últimos 3 empates no total: reavalia os próximos
+    // jogos (quem já foi notificado continua na amostra).
+    estado.avaliadosPreLive = {};
+    estado.avaliacoesPreLive = [];
+    estado.versaoCriterioPreLive = 'empates-total-v1';
+  }
   estado.cacheTimes = estado.cacheTimes || {};
   estado.chatId = estado.chatId || null;
   estado.baseFeedOk = estado.baseFeedOk || null;
@@ -391,14 +398,13 @@ async function contarPlacarExato(env, estado, jogo, contador, limite) {
   };
 }
 
-// 📝 Nos últimos 10 jogos gerais de cada time, os 3 empates mais recentes
-// de cada um precisam ser todos empates com gol (nenhum 0-0).
+// 📝 Os 3 empates mais recentes de cada time no total (sem limite de jogos
+// atrás) precisam ser todos empates com gol (nenhum 0-0).
 async function avaliarEmpatesComGol(env, estado, jogo, contador, limite) {
   const resultadosCasa = await buscarResultadosTime(env, estado, jogo.casaId, contador, limite);
   const resultadosVisitante = await buscarResultadosTime(env, estado, jogo.visitanteId, contador, limite);
   const ultimosEmpates = (resultados) => resultados
     .filter((j) => j.eventId !== jogo.eventId)
-    .slice(0, TAMANHO_AMOSTRA)
     .filter((j) => j.golsCasa === j.golsVisitante)
     .slice(0, 3)
     .map((j) => `${j.golsCasa}-${j.golsVisitante}`);
@@ -861,7 +867,7 @@ async function rotaStatus(env) {
   return json({
     versaoAmostra: VERSAO_AMOSTRA,
     criterio: '🔥 gol até o minuto 10; placar exato no máximo 2/10 nos últimos 10 de quem levou e 0/10 nos últimos 10 de quem fez; acerto = outro gol',
-    criterioPreLive: '📝 cerca de 1h antes; nos últimos 10 jogos gerais de cada time, os 3 empates mais recentes de cada um sem nenhum 0-0; acerto = pelo menos 1 gol',
+    criterioPreLive: '📝 cerca de 1h antes; últimos 3 empates de cada time no total, sem nenhum 0-0; acerto = pelo menos 1 gol',
     ultimaVerificacao: estado.ultimaVerificacao || null,
     totalRegistros: estado.registros.length,
     fogo: {
