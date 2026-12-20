@@ -4,7 +4,8 @@
 // - cerca de 1 hora antes do jogo;
 // - nos últimos 10 jogos gerais de cada time, os 3 empates mais recentes
 //   de cada um precisam ser todos empates com gol (nenhum 0-0);
-// - time com menos de 3 empates nos últimos 10 fica fora.
+// - time com menos de 3 empates nos últimos 10 fica fora;
+// - acerto = sair pelo menos 1 gol no jogo; erro = terminar 0-0.
 //
 // Critério 🔥 GOL CEDO, PLACAR RARO:
 // - primeiro gol até o minuto 10 (placar 1-0 ou 0-1);
@@ -631,14 +632,17 @@ async function executarChecagem(env) {
   // se a avaliação atrasar, avisa assim que der, ainda antes do início).
   const agoraSeg = Math.floor(agora / 1000);
   const minutosParaInicio = (jogo) => jogo.inicio ? (jogo.inicio - agoraSeg) / 60 : null;
-  // Atualiza placar final dos 📝 já notificados (sem inventar acerto/erro).
+  // 📝 Acerto = pelo menos 1 gol; erro = terminar 0-0.
   for (const r of estado.registrosPreLive) {
     const jogo = porId.get(r.eventId);
-    if (!jogo) continue;
-    r.placarAtual = `${jogo.golsCasa}-${jogo.golsVisitante}`;
-    r.statusJogo = jogo.status;
-    if (jogo.status === 3) r.resultado = 'encerrado';
-    else if (jogo.status === 2) r.resultado = 'ao vivo';
+    if (jogo) {
+      r.placarAtual = `${jogo.golsCasa}-${jogo.golsVisitante}`;
+      r.statusJogo = jogo.status;
+    }
+    const partes = String(r.placarAtual || '0-0').split('-').map((n) => inteiro(n) || 0);
+    if (partes[0] + partes[1] >= 1) r.resultado = 'acerto';
+    else if (r.statusJogo === 3) r.resultado = 'erro';
+    else r.resultado = 'pendente';
   }
   async function notificarPreLive(dados) {
     const jogo = porId.get(dados.eventId);
@@ -671,7 +675,7 @@ async function executarChecagem(env) {
         inicio,
         empatesCasa: dados.empatesCasa,
         empatesVisitante: dados.empatesVisitante,
-        resultado: 'aguardando jogo',
+        resultado: 'pendente',
         placarAtual: null,
         statusJogo: 1,
       });
@@ -781,7 +785,7 @@ async function rotaTeste(env) {
     env, estado,
     '🔥 GOL CEDO, PLACAR RARO\n' +
     'TESTE — Time da Casa x Time Visitante, 0 a 1 aos 6\'\n' +
-    'Time da Casa levou o gol · nos últimos 10 em casa, só 1/10 terminaram 0 a 1\n' +
+    'Placar 0 a 1 nos últimos 10: Time da Casa em casa 1/10 · Time Visitante fora 0/10\n' +
     '(notificação de teste do checador Gol fire)',
     contador
   );
@@ -857,7 +861,7 @@ async function rotaStatus(env) {
   return json({
     versaoAmostra: VERSAO_AMOSTRA,
     criterio: '🔥 gol até o minuto 10; placar exato no máximo 2/10 nos últimos 10 de quem levou e 0/10 nos últimos 10 de quem fez; acerto = outro gol',
-    criterioPreLive: '📝 cerca de 1h antes; nos últimos 10 jogos gerais de cada time, os 3 empates mais recentes de cada um sem nenhum 0-0',
+    criterioPreLive: '📝 cerca de 1h antes; nos últimos 10 jogos gerais de cada time, os 3 empates mais recentes de cada um sem nenhum 0-0; acerto = pelo menos 1 gol',
     ultimaVerificacao: estado.ultimaVerificacao || null,
     totalRegistros: estado.registros.length,
     fogo: {
@@ -891,9 +895,12 @@ async function rotaStatus(env) {
     aguardandoConfirmacao: Object.values(estado.aguardandoConfirmacao),
     preLive: {
       totalNotificados: estado.registrosPreLive.length,
-      aguardandoJogo: estado.registrosPreLive.filter((r) => r.resultado === 'aguardando jogo').length,
-      aoVivo: estado.registrosPreLive.filter((r) => r.resultado === 'ao vivo').length,
-      encerrados: estado.registrosPreLive.filter((r) => r.resultado === 'encerrado').length,
+      acertos: estado.registrosPreLive.filter((r) => r.resultado === 'acerto').length,
+      erros: estado.registrosPreLive.filter((r) => r.resultado === 'erro').length,
+      pendentes: estado.registrosPreLive.filter((r) => r.resultado === 'pendente').length,
+      aguardandoJogo: estado.registrosPreLive.filter((r) => r.statusJogo === 1).length,
+      aoVivo: estado.registrosPreLive.filter((r) => r.statusJogo === 2).length,
+      encerrados: estado.registrosPreLive.filter((r) => r.statusJogo === 3).length,
       aguardandoNotificacao: Object.values(estado.aguardandoNotificacaoPreLive),
       recentes: estado.registrosPreLive.slice(-30),
       avaliacoesRecentes: estado.avaliacoesPreLive.slice(-30),
