@@ -30,6 +30,7 @@ const MAX_HISTORICOS_POR_EXECUCAO = 28;
 const RESERVA_TELEGRAM = 1;
 const CHAVE_ESTADO = 'estado';
 const VERSAO_AMOSTRA = 'fogo-gol-cedo-v4-2026-12-20';
+const VERSAO_DEDUPE = 'dedupe-evento-v1-2026-12-21';
 const MINUTO_MAXIMO_GOL = 10;
 const TAMANHO_AMOSTRA = 10;
 const MAX_OCORRENCIAS_PLACAR_EXATO = 2;
@@ -87,6 +88,7 @@ function estadoZerado(preservado = {}) {
     aguardandoNotificacaoPreLive: {}, // passou no 📝, esperando a janela de ~1h
     avaliadosPreLive: {},
     versaoCriterioPreLive: 'empates-total-v1',
+    versaoDedupe: VERSAO_DEDUPE,
     cacheTimes: {}, // resultados recentes por time (pr_1), p/ não repetir busca
     chatId: preservado.chatId || null,
     baseFeedOk: preservado.baseFeedOk || null,
@@ -95,6 +97,54 @@ function estadoZerado(preservado = {}) {
     ultimaVerificacao: null,
     ultimaExecucao: null,
   };
+}
+
+// Dedupe por evento: cada critério conta um jogo uma única vez. Mantém o
+// primeiro registro de cada eventId e descarta repetições posteriores.
+// Roda em toda leitura (idempotente), então nem uma gravação concorrente
+// que ressuscite uma duplicidade volta a inflar a amostra no /status.
+function deduplicarPorEvento(registros) {
+  const vistos = new Set();
+  return (Array.isArray(registros) ? registros : []).filter((r) => {
+    if (!r || !r.eventId) return true;
+    if (vistos.has(r.eventId)) return false;
+    vistos.add(r.eventId);
+    return true;
+  });
+}
+
+function normalizarDedupe(estado) {
+  estado.registros = Array.isArray(estado.registros) ? estado.registros : [];
+  estado.registrosPreLive = Array.isArray(estado.registrosPreLive) ? estado.registrosPreLive : [];
+  estado.avaliados = estado.avaliados || {};
+  estado.avaliadosPreLive = estado.avaliadosPreLive || {};
+  estado.aguardandoNotificacaoPreLive = estado.aguardandoNotificacaoPreLive || {};
+  const antes = estado.registros.length + estado.registrosPreLive.length;
+  estado.registros = deduplicarPorEvento(estado.registros);
+  estado.registrosPreLive = deduplicarPorEvento(estado.registrosPreLive);
+  const removidos = antes - estado.registros.length - estado.registrosPreLive.length;
+  // Quem já entrou na amostra nunca é reavaliado/renotificado — inclusive
+  // depois de uma troca de critério zerar os "avaliados" (foi assim que o
+  // 📝 duplicou em 2026-12-20: critério novo republicado às 14:40 zerou
+  // avaliadosPreLive e um jogo já notificado às 14:16, ainda pré-jogo,
+  // foi reavaliado e notificado de novo às 14:44).
+  for (const r of estado.registros) {
+    if (r.eventId) estado.avaliados[r.eventId] = true;
+  }
+  for (const r of estado.registrosPreLive) {
+    if (!r.eventId) continue;
+    estado.avaliadosPreLive[r.eventId] = true;
+    delete estado.aguardandoNotificacaoPreLive[r.eventId];
+  }
+  for (const id of Object.keys(estado.aguardandoNotificacaoPreLive)) {
+    estado.avaliadosPreLive[id] = true;
+  }
+  if (removidos > 0 || estado.versaoDedupe !== VERSAO_DEDUPE) {
+    estado._migrouDedupe = true;
+    estado.versaoDedupe = VERSAO_DEDUPE;
+  }
+  estado._duplicadosRemovidos = removidos;
+  return estado;
 }
 
 async function carregarEstado(env) {
@@ -115,7 +165,7 @@ async function carregarEstado(env) {
       estado.cacheTimes = salvo.cacheTimes || {};
     }
     estado._resetouAmostra = true;
-    return estado;
+    return normalizarDedupe(estado);
   }
   const estado = salvo;
   estado.registros = Array.isArray(estado.registros) ? estado.registros : [];
@@ -138,14 +188,46 @@ async function carregarEstado(env) {
   estado.baseFeedOk = estado.baseFeedOk || null;
   estado.falhasSeguidas = estado.falhasSeguidas || 0;
   estado.ultimoAvisoFalha = estado.ultimoAvisoFalha || 0;
-  return estado;
+  // Depois de qualquer reset de critério acima: dedupe + re-semeia os
+  // avaliados a partir de quem já foi notificado/está aguardando.
+  return normalizarDedupe(estado);
 }
 
 async function salvarEstado(env, estado) {
   if (!env.ESTADO) return;
   const copia = { ...estado };
   delete copia._resetouAmostra;
+  delete copia._migrouDedupe;
+  delete copia._duplicadosRemovidos;
   await env.ESTADO.put(CHAVE_ESTADO, JSON.stringify(copia));
+}
+
+// Claim por critério+evento em chave KV separada, reivindicado ANTES de
+// enviar/contar e compartilhado entre cron e /rodar manual: uma execução
+// concorrente com estado velho (o estado é um blob único lido/reescrito
+// inteiro) encontra o claim e não manda nem conta de novo. O KV não tem
+// compare-and-swap, então o claim estreita a corrida; a rede final da
+// contagem é o dedupe por eventId na leitura (normalizarDedupe).
+function chaveClaim(criterio, eventId) {
+  return `claim:${criterio}:${eventId}`;
+}
+async function reivindicarNotificacao(env, criterio, eventId) {
+  if (!env.ESTADO || !eventId) return true;
+  try {
+    const existente = await env.ESTADO.get(chaveClaim(criterio, eventId));
+    if (existente) return false;
+    await env.ESTADO.put(
+      chaveClaim(criterio, eventId),
+      JSON.stringify({ criterio, eventId, quando: agoraISO() })
+    );
+    return true;
+  } catch (e) {
+    return true; // KV falhou: as guardas no estado ainda valem nesta execução
+  }
+}
+async function liberarClaim(env, criterio, eventId) {
+  if (!env.ESTADO || !eventId || !env.ESTADO.delete) return;
+  try { await env.ESTADO.delete(chaveClaim(criterio, eventId)); } catch (e) { /* segue */ }
 }
 
 async function telegram(env, metodo, corpo) {
@@ -439,6 +521,7 @@ async function executarChecagem(env) {
   const resumo = {
     versaoAmostra: VERSAO_AMOSTRA,
     resetouAmostra: Boolean(estado._resetouAmostra),
+    duplicadosRemovidos: estado._duplicadosRemovidos || 0,
     jogosAoVivo: 0,
     candidatosGolCedo: 0,
     aguardandoConfirmacao: 0,
@@ -589,6 +672,8 @@ async function executarChecagem(env) {
       entrou,
     });
     if (!entrou) continue;
+    if (estado.registros.some((r) => r.eventId === jogo.eventId)) continue;
+    if (!(await reivindicarNotificacao(env, 'fogo', jogo.eventId))) continue;
 
     const registro = {
       criterio: 'fogo',
@@ -651,6 +736,13 @@ async function executarChecagem(env) {
     else r.resultado = 'pendente';
   }
   async function notificarPreLive(dados) {
+    if (estado.registrosPreLive.some((r) => r.eventId === dados.eventId)) {
+      delete estado.aguardandoNotificacaoPreLive[dados.eventId];
+      return false; // já notificado e contado: nunca de novo
+    }
+    if (!(await reivindicarNotificacao(env, 'prelive-empates', dados.eventId))) {
+      return false; // outra execução (cron/manual) já reivindicou este jogo
+    }
     const jogo = porId.get(dados.eventId);
     const inicio = jogo && jogo.inicio ? jogo.inicio : dados.inicio;
     const faltam = inicio ? Math.max(0, Math.round((inicio - agoraSeg) / 60)) : null;
@@ -686,6 +778,9 @@ async function executarChecagem(env) {
         statusJogo: 1,
       });
       delete estado.aguardandoNotificacaoPreLive[dados.eventId];
+    } else {
+      // Não enviou: libera o claim p/ tentar de novo na próxima checagem.
+      await liberarClaim(env, 'prelive-empates', dados.eventId);
     }
     return enviou;
   }
@@ -699,10 +794,13 @@ async function executarChecagem(env) {
     const faltam = minutosParaInicio(jogo);
     if (faltam !== null && faltam <= 75) await notificarPreLive(dados);
   }
+  const jaNotificadosPreLive = new Set(estado.registrosPreLive.map((r) => r.eventId));
   const candidatosPreLive = jogos
     .filter((jogo) => {
       if (jogo.status !== 1 || !jogo.casa || !jogo.visitante) return false;
       if (estado.avaliadosPreLive[jogo.eventId]) return false;
+      if (jaNotificadosPreLive.has(jogo.eventId)) return false;
+      if (estado.aguardandoNotificacaoPreLive[jogo.eventId]) return false;
       const faltam = minutosParaInicio(jogo);
       return faltam !== null && faltam >= 5 && faltam <= 130;
     })
@@ -844,7 +942,9 @@ async function rotaDebug(env) {
 
 async function rotaStatus(env) {
   const estado = await carregarEstado(env);
-  if (estado._resetouAmostra) await salvarEstado(env, estado); // grava o zero
+  if (estado._resetouAmostra || estado._migrouDedupe) {
+    await salvarEstado(env, estado); // grava o zero / a migração de dedupe
+  }
   const contar = (filtro) => estado.registros.filter(filtro).length;
   const resumirRegistro = (r) => ({
     competicao: r.competicao,
@@ -869,6 +969,10 @@ async function rotaStatus(env) {
     criterio: '🔥 gol até o minuto 10; placar exato no máximo 2/10 nos últimos 10 de quem levou e 0/10 nos últimos 10 de quem fez; acerto = outro gol',
     criterioPreLive: '📝 cerca de 1h antes; últimos 3 empates de cada time no total, sem nenhum 0-0; acerto = pelo menos 1 gol',
     ultimaVerificacao: estado.ultimaVerificacao || null,
+    dedupe: {
+      versao: estado.versaoDedupe || null,
+      duplicadosRemovidos: estado._duplicadosRemovidos || 0,
+    },
     totalRegistros: estado.registros.length,
     fogo: {
       total: contar(() => true),
