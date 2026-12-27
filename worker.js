@@ -1,23 +1,18 @@
-// Gol fire — notificação 🔥 ao vivo + 📝 pré-live (a partir de 2026-12-20).
+// Gol fire — notificação 🔥 ao vivo (critério novo a partir de 2026-12-27).
 //
-// Critério 📝 PRÉ-LIVE, EMPATES COM GOL:
-// - cerca de 1 hora antes do jogo;
-// - os 3 empates mais recentes de cada time no total (sem limite de
-//   jogos atrás) precisam ser todos empates com gol (nenhum 0-0);
-// - acerto = sair pelo menos 1 gol no jogo; erro = terminar 0-0.
+// Critério 🔥 2 A 0 CEDO, JOGO ABERTO:
+// - placar 2-0 ou 0-2 alcançado até o minuto 35 inclusive;
+// - média histórica de gols dos dois times >= 3,5, igual ao levantamento
+//   de 2026-12-27: para cada time, média do total de gols (dos dois lados)
+//   nos seus últimos 10 jogos encerrados sem amistosos antes do apito
+//   (sem recorte de mando; time com menos de 10 jogos entra com o que tem),
+//   e depois a média entre os dois times (avgTotal10);
+// - acerto = sair mais 1 gol depois da entrada; erro = terminar 2-0/0-2.
 //
-// Critério 🔥 GOL CEDO, PLACAR RARO:
-// - primeiro gol até o minuto 10 (placar 1-0 ou 0-1);
-// - olha os DOIS times: mandante nos últimos 10 jogos em casa e
-//   visitante nos últimos 10 jogos fora;
-// - entra só se o placar exato ocorreu no máximo 2 vezes nos últimos 10
-//   de quem levou o gol e ZERO vezes nos últimos 10 de quem fez o gol;
-// - acerto = sair outro gol (total > 1); erro = terminar 1-0/0-1.
-//
-// As amostras antigas (pressão, probabilidade, raio, posse e pré-live)
-// foram apagadas a pedido do Wesley em 2026-12-20: na primeira execução
-// desta versão o estado é zerado (versaoAmostra) e só a nova amostra 🔥
-// passa a existir. Não há seed antigo para reimportar.
+// A notificação 📝 pré-live foi apagada a pedido do Wesley em 2026-12-27,
+// junto com o critério antigo do 🔥 (gol cedo, placar raro). A amostra do
+// 🔥 foi zerada para o novo critério (versaoAmostra): registros antigos não
+// são contados na nova amostra.
 
 const FSIGN_PADRAO = 'SW9D1eZo';
 const BASES_FEED = [
@@ -29,11 +24,11 @@ const MAX_SUBREQUISICOES = 40; // plano gratuito permite 50/execução
 const MAX_HISTORICOS_POR_EXECUCAO = 28;
 const RESERVA_TELEGRAM = 1;
 const CHAVE_ESTADO = 'estado';
-const VERSAO_AMOSTRA = 'fogo-gol-cedo-v4-2026-12-20';
+const VERSAO_AMOSTRA = 'fogo-2a0-ate35-media35-v1-2026-12-27';
 const VERSAO_DEDUPE = 'dedupe-evento-v1-2026-12-21';
-const MINUTO_MAXIMO_GOL = 10;
-const TAMANHO_AMOSTRA = 10;
-const MAX_OCORRENCIAS_PLACAR_EXATO = 2;
+const MINUTO_MAXIMO_ENTRADA = 35;
+const TAMANHO_HISTORICO = 10;
+const MEDIA_MINIMA = 3.5;
 
 export default {
   async scheduled(evento, env, ctx) {
@@ -50,11 +45,9 @@ export default {
       if (url.pathname === '/rodar') return json(await executarChecagem(env));
       if (url.pathname === '/debug') return await rotaDebug(env);
       return texto(
-        'Gol fire — checador das notificações 🔥 e 📝\n' +
-        '🔥 gol até o minuto 10; placar exato no máximo 2/10 nos últimos 10 ' +
-        'de quem levou e 0/10 nos últimos 10 de quem fez.\n' +
-        '📝 cerca de 1h antes: os 3 empates mais recentes de cada time ' +
-        'no total, sem nenhum 0-0.\n' +
+        'Gol fire — checador da notificação 🔥\n' +
+        '🔥 placar 2 a 0 ou 0 a 2 até o minuto 35, com média histórica de ' +
+        'gols dos dois times >= 3,5 (últimos 10 jogos de cada um).\n' +
         'Rotas: /teste, /status, /rodar, /debug.'
       );
     } catch (e) {
@@ -75,21 +68,19 @@ function agoraISO() {
   const d = new Date(Date.now() - 3 * 60 * 60 * 1000);
   return d.toISOString().replace('Z', '-03:00').replace(/\.\d{3}/, '');
 }
+function formatarMedia(n) {
+  return n === null || n === undefined ? '?' : Number(n).toFixed(2).replace('.', ',');
+}
 
 function estadoZerado(preservado = {}) {
   return {
     versaoAmostra: VERSAO_AMOSTRA,
     registros: [],
     avaliacoes: [], // candidatos avaliados (entrou/fora), p/ auditoria
-    aguardandoConfirmacao: {}, // gol cedo visto 1x, esperando confirmar na próxima checagem
+    aguardandoConfirmacao: {}, // 2-0/0-2 visto 1x, esperando confirmar na próxima checagem
     avaliados: {}, // eventId -> true (já avaliado, não repetir)
-    registrosPreLive: [],
-    avaliacoesPreLive: [],
-    aguardandoNotificacaoPreLive: {}, // passou no 📝, esperando a janela de ~1h
-    avaliadosPreLive: {},
-    versaoCriterioPreLive: 'empates-total-v1',
     versaoDedupe: VERSAO_DEDUPE,
-    cacheTimes: {}, // resultados recentes por time (pr_1), p/ não repetir busca
+    cacheTimes: preservado.cacheTimes || {}, // resultados recentes por time (pr_1)
     chatId: preservado.chatId || null,
     baseFeedOk: preservado.baseFeedOk || null,
     falhasSeguidas: 0,
@@ -99,7 +90,7 @@ function estadoZerado(preservado = {}) {
   };
 }
 
-// Dedupe por evento: cada critério conta um jogo uma única vez. Mantém o
+// Dedupe por evento: o critério conta um jogo uma única vez. Mantém o
 // primeiro registro de cada eventId e descarta repetições posteriores.
 // Roda em toda leitura (idempotente), então nem uma gravação concorrente
 // que ressuscite uma duplicidade volta a inflar a amostra no /status.
@@ -115,29 +106,13 @@ function deduplicarPorEvento(registros) {
 
 function normalizarDedupe(estado) {
   estado.registros = Array.isArray(estado.registros) ? estado.registros : [];
-  estado.registrosPreLive = Array.isArray(estado.registrosPreLive) ? estado.registrosPreLive : [];
   estado.avaliados = estado.avaliados || {};
-  estado.avaliadosPreLive = estado.avaliadosPreLive || {};
-  estado.aguardandoNotificacaoPreLive = estado.aguardandoNotificacaoPreLive || {};
-  const antes = estado.registros.length + estado.registrosPreLive.length;
+  const antes = estado.registros.length;
   estado.registros = deduplicarPorEvento(estado.registros);
-  estado.registrosPreLive = deduplicarPorEvento(estado.registrosPreLive);
-  const removidos = antes - estado.registros.length - estado.registrosPreLive.length;
-  // Quem já entrou na amostra nunca é reavaliado/renotificado — inclusive
-  // depois de uma troca de critério zerar os "avaliados" (foi assim que o
-  // 📝 duplicou em 2026-12-20: critério novo republicado às 14:40 zerou
-  // avaliadosPreLive e um jogo já notificado às 14:16, ainda pré-jogo,
-  // foi reavaliado e notificado de novo às 14:44).
+  const removidos = antes - estado.registros.length;
+  // Quem já entrou na amostra nunca é reavaliado/renotificado.
   for (const r of estado.registros) {
     if (r.eventId) estado.avaliados[r.eventId] = true;
-  }
-  for (const r of estado.registrosPreLive) {
-    if (!r.eventId) continue;
-    estado.avaliadosPreLive[r.eventId] = true;
-    delete estado.aguardandoNotificacaoPreLive[r.eventId];
-  }
-  for (const id of Object.keys(estado.aguardandoNotificacaoPreLive)) {
-    estado.avaliadosPreLive[id] = true;
   }
   if (removidos > 0 || estado.versaoDedupe !== VERSAO_DEDUPE) {
     estado._migrouDedupe = true;
@@ -153,17 +128,9 @@ async function carregarEstado(env) {
     try { salvo = await env.ESTADO.get(CHAVE_ESTADO, 'json'); } catch (e) { /* segue zerado */ }
   }
   if (!salvo || salvo.versaoAmostra !== VERSAO_AMOSTRA) {
-    // Primeira execução desta versão: apaga todas as amostras antigas,
-    // preservando só o chat do Telegram e a base do feed que funcionava.
+    // Primeira execução desta versão: apaga as amostras antigas (🔥 antigo
+    // e 📝), preservando só chat do Telegram, base do feed e cache de times.
     const estado = estadoZerado(salvo || {});
-    if (salvo && String(salvo.versaoAmostra || '').includes('2026-12-20')) {
-      // Troca de critério do 🔥 zera só a amostra 🔥; o 📝 continua.
-      estado.registrosPreLive = Array.isArray(salvo.registrosPreLive) ? salvo.registrosPreLive : [];
-      estado.avaliacoesPreLive = Array.isArray(salvo.avaliacoesPreLive) ? salvo.avaliacoesPreLive : [];
-      estado.aguardandoNotificacaoPreLive = salvo.aguardandoNotificacaoPreLive || {};
-      estado.avaliadosPreLive = salvo.avaliadosPreLive || {};
-      estado.cacheTimes = salvo.cacheTimes || {};
-    }
     estado._resetouAmostra = true;
     return normalizarDedupe(estado);
   }
@@ -172,24 +139,11 @@ async function carregarEstado(env) {
   estado.avaliacoes = Array.isArray(estado.avaliacoes) ? estado.avaliacoes : [];
   estado.aguardandoConfirmacao = estado.aguardandoConfirmacao || {};
   estado.avaliados = estado.avaliados || {};
-  estado.registrosPreLive = Array.isArray(estado.registrosPreLive) ? estado.registrosPreLive : [];
-  estado.avaliacoesPreLive = Array.isArray(estado.avaliacoesPreLive) ? estado.avaliacoesPreLive : [];
-  estado.aguardandoNotificacaoPreLive = estado.aguardandoNotificacaoPreLive || {};
-  estado.avaliadosPreLive = estado.avaliadosPreLive || {};
-  if (estado.versaoCriterioPreLive !== 'empates-total-v1') {
-    // Critério 📝 mudou p/ últimos 3 empates no total: reavalia os próximos
-    // jogos (quem já foi notificado continua na amostra).
-    estado.avaliadosPreLive = {};
-    estado.avaliacoesPreLive = [];
-    estado.versaoCriterioPreLive = 'empates-total-v1';
-  }
   estado.cacheTimes = estado.cacheTimes || {};
   estado.chatId = estado.chatId || null;
   estado.baseFeedOk = estado.baseFeedOk || null;
   estado.falhasSeguidas = estado.falhasSeguidas || 0;
   estado.ultimoAvisoFalha = estado.ultimoAvisoFalha || 0;
-  // Depois de qualquer reset de critério acima: dedupe + re-semeia os
-  // avaliados a partir de quem já foi notificado/está aguardando.
   return normalizarDedupe(estado);
 }
 
@@ -384,19 +338,6 @@ async function listarJogos(env, estado, contador) {
   return [...jogosPorId.values()];
 }
 
-function normalizarNome(nome) {
-  return String(nome || '')
-    .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
-    .toLowerCase().replace(/\s+w$/, '').replace(/[^a-z0-9 ]/g, ' ')
-    .replace(/\s+/g, ' ').trim();
-}
-function mesmoTime(a, b) {
-  const na = normalizarNome(a);
-  const nb = normalizarNome(b);
-  if (!na || !nb) return false;
-  return na === nb || na.includes(nb) || nb.includes(na);
-}
-
 function categoriaDoJogo(jogo) {
   const texto = `${jogo.competicao} ${jogo.casa} ${jogo.visitante}`;
   if (/\bwomen\b|\bfeminino\b|\bfeminina\b/i.test(texto) || /\sW$/.test(jogo.casa) || /\sW$/.test(jogo.visitante)) {
@@ -410,7 +351,7 @@ function categoriaDoJogo(jogo) {
 
 // Histórico por time (pr_1): resultados recentes daquele time, o mesmo
 // feed que o app usa. O df_hh (confronto) não traz os últimos jogos dos
-// times neste formato — foi o que zerou as amostras na v1/v2.
+// times neste formato — foi o que zerou as amostras na v1/v2 de 2026-12-20.
 async function buscarResultadosTime(env, estado, timeId, contador, limite) {
   if (!timeId) return [];
   const cache = estado.cacheTimes[timeId];
@@ -446,73 +387,45 @@ async function buscarResultadosTime(env, estado, timeId, contador, limite) {
   return jogos;
 }
 
-async function contarPlacarExato(env, estado, jogo, contador, limite) {
-  const casaLevou = jogo.golsCasa === 0 && jogo.golsVisitante === 1;
-  const quemLevou = casaLevou ? jogo.casa : jogo.visitante;
-  const placarExato = `${jogo.golsCasa}-${jogo.golsVisitante}`;
+// Média histórica igual à do levantamento (avgTotal10): para cada time,
+// média do total de gols (dos dois lados) nos seus últimos 10 jogos
+// encerrados sem amistosos antes do apito, sem recorte de mando; depois a
+// média entre os dois times. Time com menos de 10 jogos entra com o que
+// tem; sem nenhum jogo no histórico, a média não existe e não entra.
+async function avaliarMediaHistorica(env, estado, jogo, contador, limite) {
   const resultadosCasa = await buscarResultadosTime(env, estado, jogo.casaId, contador, limite);
   const resultadosVisitante = await buscarResultadosTime(env, estado, jogo.visitanteId, contador, limite);
-  const amostraCasa = resultadosCasa
-    .filter((j) => j.eventId !== jogo.eventId && j.casaId === jogo.casaId)
-    .slice(0, TAMANHO_AMOSTRA);
-  const amostraVisitante = resultadosVisitante
-    .filter((j) => j.eventId !== jogo.eventId && j.visitanteId === jogo.visitanteId)
-    .slice(0, TAMANHO_AMOSTRA);
-  const placaresCasa = amostraCasa.map((j) => `${j.golsCasa}-${j.golsVisitante}`);
-  const placaresVisitante = amostraVisitante.map((j) => `${j.golsCasa}-${j.golsVisitante}`);
-  const ocorrenciasCasa = placaresCasa.filter((p) => p === placarExato).length;
-  const ocorrenciasVisitante = placaresVisitante.filter((p) => p === placarExato).length;
-  return {
-    casaLevou,
-    quemLevou,
-    placarExato,
-    tamanhoAmostraCasa: amostraCasa.length,
-    tamanhoAmostraVisitante: amostraVisitante.length,
-    ocorrenciasCasa,
-    ocorrenciasVisitante,
-    placaresCasa,
-    placaresVisitante,
-    // Compatibilidade: ocorrências de quem levou, p/ leitura rápida.
-    tamanhoAmostra: casaLevou ? amostraCasa.length : amostraVisitante.length,
-    ocorrencias: casaLevou ? ocorrenciasCasa : ocorrenciasVisitante,
-    placaresAmostra: casaLevou ? placaresCasa : placaresVisitante,
-    historicoLido: resultadosCasa.length + resultadosVisitante.length,
-  };
-}
-
-// 📝 Os 3 empates mais recentes de cada time no total (sem limite de jogos
-// atrás) precisam ser todos empates com gol (nenhum 0-0).
-async function avaliarEmpatesComGol(env, estado, jogo, contador, limite) {
-  const resultadosCasa = await buscarResultadosTime(env, estado, jogo.casaId, contador, limite);
-  const resultadosVisitante = await buscarResultadosTime(env, estado, jogo.visitanteId, contador, limite);
-  const ultimosEmpates = (resultados) => resultados
+  const ultimos10 = (resultados) => resultados
     .filter((j) => j.eventId !== jogo.eventId)
-    .filter((j) => j.golsCasa === j.golsVisitante)
-    .slice(0, 3)
-    .map((j) => `${j.golsCasa}-${j.golsVisitante}`);
-  const empatesCasa = ultimosEmpates(resultadosCasa);
-  const empatesVisitante = ultimosEmpates(resultadosVisitante);
-  const passa = (lista) => lista.length >= 3 && lista.every((p) => p !== '0-0');
+    .slice(0, TAMANHO_HISTORICO);
+  const amostraCasa = ultimos10(resultadosCasa);
+  const amostraVisitante = ultimos10(resultadosVisitante);
+  const mediaTotal = (amostra) => amostra.length
+    ? amostra.reduce((soma, j) => soma + j.golsCasa + j.golsVisitante, 0) / amostra.length
+    : null;
+  const mediaCasa = mediaTotal(amostraCasa);
+  const mediaVisitante = mediaTotal(amostraVisitante);
+  const mediaHistorica = mediaCasa !== null && mediaVisitante !== null
+    ? (mediaCasa + mediaVisitante) / 2
+    : null;
   return {
-    empatesCasa,
-    empatesVisitante,
+    mediaCasa,
+    mediaVisitante,
+    mediaHistorica,
+    jogosHistoricoCasa: amostraCasa.length,
+    jogosHistoricoVisitante: amostraVisitante.length,
+    totaisCasa: amostraCasa.map((j) => j.golsCasa + j.golsVisitante),
+    totaisVisitante: amostraVisitante.map((j) => j.golsCasa + j.golsVisitante),
     historicoLido: resultadosCasa.length + resultadosVisitante.length,
-    entrou: passa(empatesCasa) && passa(empatesVisitante),
+    entrou: mediaHistorica !== null && mediaHistorica >= MEDIA_MINIMA,
   };
 }
 
-function horarioBahia(epochSegundos) {
-  if (!epochSegundos) return null;
-  const d = new Date(epochSegundos * 1000 - 3 * 60 * 60 * 1000);
-  const dois = (n) => String(n).padStart(2, '0');
-  return `${dois(d.getUTCHours())}:${dois(d.getUTCMinutes())}`;
-}
-
-function ehGolCedo(jogo) {
+function ehCandidatoFogo(jogo) {
   return jogo.status === 2 &&
-    ((jogo.golsCasa === 1 && jogo.golsVisitante === 0) ||
-     (jogo.golsCasa === 0 && jogo.golsVisitante === 1)) &&
-    jogo.minuto !== null && jogo.minuto <= MINUTO_MAXIMO_GOL;
+    ((jogo.golsCasa === 2 && jogo.golsVisitante === 0) ||
+     (jogo.golsCasa === 0 && jogo.golsVisitante === 2)) &&
+    jogo.minuto !== null && jogo.minuto <= MINUTO_MAXIMO_ENTRADA;
 }
 
 async function executarChecagem(env) {
@@ -523,13 +436,10 @@ async function executarChecagem(env) {
     resetouAmostra: Boolean(estado._resetouAmostra),
     duplicadosRemovidos: estado._duplicadosRemovidos || 0,
     jogosAoVivo: 0,
-    candidatosGolCedo: 0,
+    candidatos: 0,
     aguardandoConfirmacao: 0,
     avaliadosAgora: 0,
     novosFogo: 0,
-    candidatosPreLive: 0,
-    avaliadosPreLiveAgora: 0,
-    novosPreLive: 0,
     avisosEnviados: 0,
   };
   const agora = Date.now();
@@ -567,14 +477,14 @@ async function executarChecagem(env) {
     if (jogo) {
       const total = jogo.golsCasa + jogo.golsVisitante;
       const placar = `${jogo.golsCasa}-${jogo.golsVisitante}`;
-      if (total > 1) {
-        r.resultado = 'acerto'; // saiu outro gol
+      if (total > 2) {
+        r.resultado = 'acerto'; // saiu mais 1 gol depois da entrada
         r.placarAtual = placar;
-      } else if (total === 0) {
+      } else if (total < 2) {
         r.resultado = 'anulado — gol anulado/oscilação';
         r.placarAtual = placar;
       } else if (jogo.status === 3) {
-        r.resultado = 'erro'; // terminou 1-0/0-1
+        r.resultado = 'erro'; // terminou 2-0/0-2
         r.placarAtual = placar;
       }
     } else if (agora - Date.parse(r.data) > 150 * 60 * 1000) {
@@ -582,10 +492,10 @@ async function executarChecagem(env) {
     }
   }
 
-  // Confirmação anti-oscilação: gol cedo só é avaliado quando o placar
-  // se mantém na checagem seguinte (gol anulado volta a 0-0 e é descartado;
+  // Confirmação anti-oscilação: o 2-0/0-2 só é avaliado quando o placar se
+  // mantém na checagem seguinte (gol anulado volta atrás e é descartado;
   // outro gol antes da confirmação também descarta, p/ não contar acerto
-  // garantido). O minuto guardado é o da primeira vez que o gol foi visto.
+  // garantido). O minuto guardado é o da primeira vez que o placar foi visto.
   const paraAvaliar = [];
   const vistosAgora = new Set();
   for (const jogo of jogos) {
@@ -594,16 +504,16 @@ async function executarChecagem(env) {
     if (pendente) {
       const placarAtual = `${jogo.golsCasa}-${jogo.golsVisitante}`;
       if (jogo.status === 2 && placarAtual === pendente.placar) {
-        paraAvaliar.push({ jogo, minutoGol: pendente.minuto, minutoFonte: pendente.minutoFonte });
+        paraAvaliar.push({ jogo, minutoEntrada: pendente.minuto, minutoFonte: pendente.minutoFonte });
         vistosAgora.add(jogo.eventId);
         continue;
       }
       // Placar mudou antes de confirmar: descarta esta ocorrência.
       delete estado.aguardandoConfirmacao[jogo.eventId];
-      if (!ehGolCedo(jogo)) continue;
-      // Caiu em outro placar de gol cedo (ex.: 1-0 virou 0-1): recomeça a confirmação.
+      if (!ehCandidatoFogo(jogo)) continue;
+      // Caiu em outro placar candidato (ex.: 2-0 virou 0-2): recomeça a confirmação.
     }
-    if (ehGolCedo(jogo)) {
+    if (ehCandidatoFogo(jogo)) {
       estado.aguardandoConfirmacao[jogo.eventId] = {
         placar: `${jogo.golsCasa}-${jogo.golsVisitante}`,
         minuto: jogo.minuto,
@@ -620,232 +530,82 @@ async function executarChecagem(env) {
   for (const id of Object.keys(estado.aguardandoConfirmacao)) {
     if (!porId.has(id)) delete estado.aguardandoConfirmacao[id];
   }
-  resumo.candidatosGolCedo = vistosAgora.size;
+  resumo.candidatos = vistosAgora.size;
   resumo.aguardandoConfirmacao = Object.keys(estado.aguardandoConfirmacao).length;
 
   // Avalia os confirmados, mais cedo primeiro, dentro do orçamento.
-  paraAvaliar.sort((a, b) => a.minutoGol - b.minutoGol);
+  paraAvaliar.sort((a, b) => a.minutoEntrada - b.minutoEntrada);
   const limiteBuscas = MAX_SUBREQUISICOES - RESERVA_TELEGRAM;
   let historicos = 0;
-  for (const { jogo, minutoGol, minutoFonte } of paraAvaliar) {
+  for (const { jogo, minutoEntrada, minutoFonte } of paraAvaliar) {
     if (historicos >= MAX_HISTORICOS_POR_EXECUCAO || contador.n >= limiteBuscas) break;
     historicos++;
-    let contagem = null;
+    let avaliacao = null;
     try {
-      contagem = await contarPlacarExato(env, estado, jogo, contador, limiteBuscas);
+      avaliacao = await avaliarMediaHistorica(env, estado, jogo, contador, limiteBuscas);
     } catch (e) {
-      contagem = null; // falha de leitura: tenta de novo na próxima checagem
+      avaliacao = null; // falha de leitura: tenta de novo na próxima checagem
     }
-    if (!contagem) continue;
+    if (!avaliacao) continue;
     delete estado.aguardandoConfirmacao[jogo.eventId];
     estado.avaliados[jogo.eventId] = true;
     resumo.avaliadosAgora++;
-    const ocorrenciasQuemLevou = contagem.casaLevou
-      ? contagem.ocorrenciasCasa : contagem.ocorrenciasVisitante;
-    const ocorrenciasQuemFez = contagem.casaLevou
-      ? contagem.ocorrenciasVisitante : contagem.ocorrenciasCasa;
-    const entrou = contagem.tamanhoAmostraCasa >= TAMANHO_AMOSTRA &&
-      contagem.tamanhoAmostraVisitante >= TAMANHO_AMOSTRA &&
-      ocorrenciasQuemLevou <= MAX_OCORRENCIAS_PLACAR_EXATO &&
-      ocorrenciasQuemFez === 0;
     estado.avaliacoes.push({
       data: agoraISO(),
       eventId: jogo.eventId,
       competicao: jogo.competicao,
       casa: jogo.casa,
       visitante: jogo.visitante,
-      minuto: minutoGol,
+      minuto: minutoEntrada,
       placarInicial: `${jogo.golsCasa}-${jogo.golsVisitante}`,
-      quemLevou: contagem.quemLevou,
-      ladoQuemLevou: contagem.casaLevou ? 'casa' : 'fora',
-      placarExato: contagem.placarExato,
-      ocorrencias: contagem.ocorrencias,
-      tamanhoAmostra: contagem.tamanhoAmostra,
-      placaresAmostra: contagem.placaresAmostra,
-      ocorrenciasCasa: contagem.ocorrenciasCasa,
-      ocorrenciasVisitante: contagem.ocorrenciasVisitante,
-      tamanhoAmostraCasa: contagem.tamanhoAmostraCasa,
-      tamanhoAmostraVisitante: contagem.tamanhoAmostraVisitante,
-      placaresCasa: contagem.placaresCasa,
-      placaresVisitante: contagem.placaresVisitante,
-      historicoLido: contagem.historicoLido,
-      entrou,
+      mediaHistorica: avaliacao.mediaHistorica,
+      mediaCasa: avaliacao.mediaCasa,
+      mediaVisitante: avaliacao.mediaVisitante,
+      jogosHistoricoCasa: avaliacao.jogosHistoricoCasa,
+      jogosHistoricoVisitante: avaliacao.jogosHistoricoVisitante,
+      historicoLido: avaliacao.historicoLido,
+      entrou: avaliacao.entrou,
     });
-    if (!entrou) continue;
+    if (!avaliacao.entrou) continue;
     if (estado.registros.some((r) => r.eventId === jogo.eventId)) continue;
-    if (!(await reivindicarNotificacao(env, 'fogo', jogo.eventId))) continue;
+    if (!(await reivindicarNotificacao(env, 'fogo-2a0', jogo.eventId))) continue;
 
     const registro = {
-      criterio: 'fogo',
+      criterio: 'fogo-2a0-ate35-media35',
       data: agoraISO(),
       eventId: jogo.eventId,
       competicao: jogo.competicao,
       categoria: categoriaDoJogo(jogo),
       casa: jogo.casa,
       visitante: jogo.visitante,
-      minuto: minutoGol,
+      minuto: minutoEntrada,
       minutoFonte: minutoFonte || null,
       minutoNotificacao: jogo.minuto,
       placarInicial: `${jogo.golsCasa}-${jogo.golsVisitante}`,
-      quemLevou: contagem.quemLevou,
-      ladoQuemLevou: contagem.casaLevou ? 'casa' : 'fora',
-      placarExato: contagem.placarExato,
-      ocorrencias: contagem.ocorrencias,
-      tamanhoAmostra: contagem.tamanhoAmostra,
-      placaresAmostra: contagem.placaresAmostra,
-      ocorrenciasCasa: contagem.ocorrenciasCasa,
-      ocorrenciasVisitante: contagem.ocorrenciasVisitante,
-      tamanhoAmostraCasa: contagem.tamanhoAmostraCasa,
-      tamanhoAmostraVisitante: contagem.tamanhoAmostraVisitante,
-      placaresCasa: contagem.placaresCasa,
-      placaresVisitante: contagem.placaresVisitante,
+      mediaHistorica: avaliacao.mediaHistorica,
+      mediaCasa: avaliacao.mediaCasa,
+      mediaVisitante: avaliacao.mediaVisitante,
+      jogosHistoricoCasa: avaliacao.jogosHistoricoCasa,
+      jogosHistoricoVisitante: avaliacao.jogosHistoricoVisitante,
+      totaisCasa: avaliacao.totaisCasa,
+      totaisVisitante: avaliacao.totaisVisitante,
       resultado: 'pendente',
       placarAtual: null,
     };
     estado.registros.push(registro);
     resumo.novosFogo++;
     const mensagem =
-      '🔥 GOL CEDO, PLACAR RARO\n' +
+      '🔥 2 A 0 CEDO, JOGO ABERTO\n' +
       `${jogo.competicao} — ${jogo.casa} x ${jogo.visitante}, ` +
-      `${jogo.golsCasa} a ${jogo.golsVisitante} aos ${minutoGol}'\n` +
-      `Placar ${contagem.placarExato.replace('-', ' a ')} nos últimos 10: ` +
-      `${jogo.casa} em casa ${contagem.ocorrenciasCasa}/10 · ` +
-      `${jogo.visitante} fora ${contagem.ocorrenciasVisitante}/10`;
+      `${jogo.golsCasa} a ${jogo.golsVisitante} aos ${minutoEntrada}'\n` +
+      `Média histórica de gols: ${formatarMedia(avaliacao.mediaHistorica)} ` +
+      `(${jogo.casa} ${formatarMedia(avaliacao.mediaCasa)} · ` +
+      `${jogo.visitante} ${formatarMedia(avaliacao.mediaVisitante)}, ` +
+      'últimos 10 jogos de cada um)';
     try {
       if (await enviarTelegram(env, estado, mensagem, contador)) resumo.avisosEnviados++;
     } catch (e) {
       console.log('falha ao avisar no Telegram', e && e.message);
-    }
-  }
-
-  // 📝 PRÉ-LIVE: avalia jogos que começam em até ~2h (p/ dar tempo da fila
-  // de históricos) e notifica cerca de 1h antes (janela de 75 a 35 min;
-  // se a avaliação atrasar, avisa assim que der, ainda antes do início).
-  const agoraSeg = Math.floor(agora / 1000);
-  const minutosParaInicio = (jogo) => jogo.inicio ? (jogo.inicio - agoraSeg) / 60 : null;
-  // 📝 Acerto = pelo menos 1 gol; erro = terminar 0-0.
-  for (const r of estado.registrosPreLive) {
-    const jogo = porId.get(r.eventId);
-    if (jogo) {
-      r.placarAtual = `${jogo.golsCasa}-${jogo.golsVisitante}`;
-      r.statusJogo = jogo.status;
-    }
-    const partes = String(r.placarAtual || '0-0').split('-').map((n) => inteiro(n) || 0);
-    if (partes[0] + partes[1] >= 1) r.resultado = 'acerto';
-    else if (r.statusJogo === 3) r.resultado = 'erro';
-    else r.resultado = 'pendente';
-  }
-  async function notificarPreLive(dados) {
-    if (estado.registrosPreLive.some((r) => r.eventId === dados.eventId)) {
-      delete estado.aguardandoNotificacaoPreLive[dados.eventId];
-      return false; // já notificado e contado: nunca de novo
-    }
-    if (!(await reivindicarNotificacao(env, 'prelive-empates', dados.eventId))) {
-      return false; // outra execução (cron/manual) já reivindicou este jogo
-    }
-    const jogo = porId.get(dados.eventId);
-    const inicio = jogo && jogo.inicio ? jogo.inicio : dados.inicio;
-    const faltam = inicio ? Math.max(0, Math.round((inicio - agoraSeg) / 60)) : null;
-    const hora = horarioBahia(inicio);
-    const mensagem =
-      '📝 PRÉ-LIVE — EMPATES COM GOL\n' +
-      `${dados.competicao} — ${dados.casa} x ${dados.visitante}` +
-      `${hora ? `, começa às ${hora}` : ''}${faltam !== null ? ` (em ~${faltam} min)` : ''}\n` +
-      `Últimos 3 empates do ${dados.casa}: ${dados.empatesCasa.join(', ')} · ` +
-      `do ${dados.visitante}: ${dados.empatesVisitante.join(', ')}`;
-    let enviou = false;
-    try {
-      enviou = await enviarTelegram(env, estado, mensagem, contador);
-    } catch (e) {
-      console.log('falha ao avisar pré-live no Telegram', e && e.message);
-    }
-    if (enviou) {
-      resumo.avisosEnviados++;
-      resumo.novosPreLive++;
-      estado.registrosPreLive.push({
-        criterio: 'prelive-empates',
-        data: agoraISO(),
-        eventId: dados.eventId,
-        competicao: dados.competicao,
-        categoria: dados.categoria,
-        casa: dados.casa,
-        visitante: dados.visitante,
-        inicio,
-        empatesCasa: dados.empatesCasa,
-        empatesVisitante: dados.empatesVisitante,
-        resultado: 'pendente',
-        placarAtual: null,
-        statusJogo: 1,
-      });
-      delete estado.aguardandoNotificacaoPreLive[dados.eventId];
-    } else {
-      // Não enviou: libera o claim p/ tentar de novo na próxima checagem.
-      await liberarClaim(env, 'prelive-empates', dados.eventId);
-    }
-    return enviou;
-  }
-  // Quem já passou e entrou na janela de ~1h: notifica agora.
-  for (const dados of Object.values(estado.aguardandoNotificacaoPreLive)) {
-    const jogo = porId.get(dados.eventId);
-    if (!jogo || jogo.status !== 1) {
-      delete estado.aguardandoNotificacaoPreLive[dados.eventId];
-      continue;
-    }
-    const faltam = minutosParaInicio(jogo);
-    if (faltam !== null && faltam <= 75) await notificarPreLive(dados);
-  }
-  const jaNotificadosPreLive = new Set(estado.registrosPreLive.map((r) => r.eventId));
-  const candidatosPreLive = jogos
-    .filter((jogo) => {
-      if (jogo.status !== 1 || !jogo.casa || !jogo.visitante) return false;
-      if (estado.avaliadosPreLive[jogo.eventId]) return false;
-      if (jaNotificadosPreLive.has(jogo.eventId)) return false;
-      if (estado.aguardandoNotificacaoPreLive[jogo.eventId]) return false;
-      const faltam = minutosParaInicio(jogo);
-      return faltam !== null && faltam >= 5 && faltam <= 130;
-    })
-    .sort((a, b) => a.inicio - b.inicio);
-  resumo.candidatosPreLive = candidatosPreLive.length;
-  for (const jogo of candidatosPreLive) {
-    if (historicos >= MAX_HISTORICOS_POR_EXECUCAO || contador.n >= limiteBuscas) break;
-    historicos++;
-    let avaliacao = null;
-    try {
-      avaliacao = await avaliarEmpatesComGol(env, estado, jogo, contador, limiteBuscas);
-    } catch (e) {
-      avaliacao = null; // tenta de novo na próxima checagem
-    }
-    if (!avaliacao) continue;
-    estado.avaliadosPreLive[jogo.eventId] = true;
-    resumo.avaliadosPreLiveAgora++;
-    estado.avaliacoesPreLive.push({
-      data: agoraISO(),
-      eventId: jogo.eventId,
-      competicao: jogo.competicao,
-      casa: jogo.casa,
-      visitante: jogo.visitante,
-      inicio: jogo.inicio,
-      empatesCasa: avaliacao.empatesCasa,
-      empatesVisitante: avaliacao.empatesVisitante,
-      historicoLido: avaliacao.historicoLido,
-      entrou: avaliacao.entrou,
-    });
-    if (!avaliacao.entrou) continue;
-    const dados = {
-      eventId: jogo.eventId,
-      competicao: jogo.competicao,
-      categoria: categoriaDoJogo(jogo),
-      casa: jogo.casa,
-      visitante: jogo.visitante,
-      inicio: jogo.inicio,
-      empatesCasa: avaliacao.empatesCasa,
-      empatesVisitante: avaliacao.empatesVisitante,
-    };
-    const faltam = minutosParaInicio(jogo);
-    if (faltam !== null && faltam > 75) {
-      estado.aguardandoNotificacaoPreLive[jogo.eventId] = dados;
-    } else {
-      await notificarPreLive(dados);
     }
   }
 
@@ -855,15 +615,6 @@ async function executarChecagem(env) {
   }
   if (estado.avaliacoes.length > 300) estado.avaliacoes = estado.avaliacoes.slice(-300);
   if (estado.registros.length > 1000) estado.registros = estado.registros.slice(-1000);
-  for (const id of Object.keys(estado.avaliadosPreLive)) {
-    if (!porId.has(id)) delete estado.avaliadosPreLive[id];
-  }
-  if (estado.avaliacoesPreLive.length > 300) {
-    estado.avaliacoesPreLive = estado.avaliacoesPreLive.slice(-300);
-  }
-  if (estado.registrosPreLive.length > 500) {
-    estado.registrosPreLive = estado.registrosPreLive.slice(-500);
-  }
   const idsCache = Object.keys(estado.cacheTimes);
   if (idsCache.length > 400) {
     idsCache.sort((a, b) => (estado.cacheTimes[a].ts || 0) - (estado.cacheTimes[b].ts || 0));
@@ -887,9 +638,10 @@ async function rotaTeste(env) {
   }
   const enviou = await enviarTelegram(
     env, estado,
-    '🔥 GOL CEDO, PLACAR RARO\n' +
-    'TESTE — Time da Casa x Time Visitante, 0 a 1 aos 6\'\n' +
-    'Placar 0 a 1 nos últimos 10: Time da Casa em casa 1/10 · Time Visitante fora 0/10\n' +
+    '🔥 2 A 0 CEDO, JOGO ABERTO\n' +
+    'TESTE — Time da Casa x Time Visitante, 2 a 0 aos 20\'\n' +
+    'Média histórica de gols: 3,87 (Time da Casa 4,10 · Time Visitante 3,64, ' +
+    'últimos 10 jogos de cada um)\n' +
     '(notificação de teste do checador Gol fire)',
     contador
   );
@@ -923,7 +675,7 @@ async function rotaDebug(env) {
   saida.totalJogosLidos = jogos.length;
   saida.jogosPorStatus = porStatus;
   saida.aoVivo = aoVivo.length;
-  saida.golsCedoAgora = aoVivo.filter(ehGolCedo).map((j) => ({
+  saida.candidatosAgora = aoVivo.filter(ehCandidatoFogo).map((j) => ({
     competicao: j.competicao, casa: j.casa, visitante: j.visitante,
     placar: `${j.golsCasa}-${j.golsVisitante}`, minuto: j.minuto,
     minutoFonte: j.minutoFonte, jaAvaliado: Boolean(estado.avaliados[j.eventId]),
@@ -952,22 +704,20 @@ async function rotaStatus(env) {
     visitante: r.visitante,
     minuto: r.minuto,
     placarInicial: r.placarInicial,
-    quemLevou: r.quemLevou,
-    ladoQuemLevou: r.ladoQuemLevou,
-    ocorrenciasPlacarExato: `${r.ocorrencias}/${r.tamanhoAmostra}`,
-    ocorrenciasCasa: r.ocorrenciasCasa ?? null,
-    ocorrenciasVisitante: r.ocorrenciasVisitante ?? null,
-    placaresAmostra: r.placaresAmostra,
-    placaresCasa: r.placaresCasa || null,
-    placaresVisitante: r.placaresVisitante || null,
+    mediaHistorica: r.mediaHistorica ?? null,
+    mediaCasa: r.mediaCasa ?? null,
+    mediaVisitante: r.mediaVisitante ?? null,
+    jogosHistoricoCasa: r.jogosHistoricoCasa ?? null,
+    jogosHistoricoVisitante: r.jogosHistoricoVisitante ?? null,
     resultado: r.resultado,
     placarAtual: r.placarAtual || null,
     registradoEm: r.data,
   });
   return json({
     versaoAmostra: VERSAO_AMOSTRA,
-    criterio: '🔥 gol até o minuto 10; placar exato no máximo 2/10 nos últimos 10 de quem levou e 0/10 nos últimos 10 de quem fez; acerto = outro gol',
-    criterioPreLive: '📝 cerca de 1h antes; últimos 3 empates de cada time no total, sem nenhum 0-0; acerto = pelo menos 1 gol',
+    criterio: '🔥 placar 2-0 ou 0-2 até o minuto 35 e média histórica de gols dos dois times >= 3,5 ' +
+      '(média do total de gols nos últimos 10 jogos de cada time, sem amistosos, média entre os dois); ' +
+      'acerto = mais 1 gol depois da entrada; erro = terminar 2-0/0-2',
     ultimaVerificacao: estado.ultimaVerificacao || null,
     dedupe: {
       versao: estado.versaoDedupe || null,
@@ -982,39 +732,10 @@ async function rotaStatus(env) {
       anulados: contar((r) => String(r.resultado).startsWith('anulado')),
       encerradosSemConfirmar: contar((r) => r.resultado === 'encerrado — verificar placar final'),
     },
-    porRaridade: (() => {
-      const grupo = (campo, n) => ({
-        total: contar((r) => r[campo] === n),
-        acertos: contar((r) => r[campo] === n && r.resultado === 'acerto'),
-        erros: contar((r) => r[campo] === n && r.resultado === 'erro'),
-        pendentes: contar((r) => r[campo] === n && r.resultado === 'pendente'),
-      });
-      const lado = (campo) => ({
-        '8/10 sem o placar (2 ocorrencias)': grupo(campo, 2),
-        '9/10 sem o placar (1 ocorrencia)': grupo(campo, 1),
-        '10/10 sem o placar (0 ocorrencias)': grupo(campo, 0),
-      });
-      return {
-        mandanteEmCasa: lado('ocorrenciasCasa'),
-        visitanteFora: lado('ocorrenciasVisitante'),
-      };
-    })(),
     pendentes: estado.registros.filter((r) => r.resultado === 'pendente').map(resumirRegistro),
     recentes: estado.registros.slice(-30).map(resumirRegistro),
     avaliacoesRecentes: estado.avaliacoes.slice(-30),
     aguardandoConfirmacao: Object.values(estado.aguardandoConfirmacao),
-    preLive: {
-      totalNotificados: estado.registrosPreLive.length,
-      acertos: estado.registrosPreLive.filter((r) => r.resultado === 'acerto').length,
-      erros: estado.registrosPreLive.filter((r) => r.resultado === 'erro').length,
-      pendentes: estado.registrosPreLive.filter((r) => r.resultado === 'pendente').length,
-      aguardandoJogo: estado.registrosPreLive.filter((r) => r.statusJogo === 1).length,
-      aoVivo: estado.registrosPreLive.filter((r) => r.statusJogo === 2).length,
-      encerrados: estado.registrosPreLive.filter((r) => r.statusJogo === 3).length,
-      aguardandoNotificacao: Object.values(estado.aguardandoNotificacaoPreLive),
-      recentes: estado.registrosPreLive.slice(-30),
-      avaliacoesRecentes: estado.avaliacoesPreLive.slice(-30),
-    },
     porCategoria: {
       'masculino adulto': contar((r) => r.categoria === 'masculino adulto'),
       feminino: contar((r) => r.categoria === 'feminino'),
