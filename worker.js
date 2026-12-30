@@ -13,6 +13,22 @@
 // junto com o critério antigo do 🔥 (gol cedo, placar raro). A amostra do
 // 🔥 foi zerada para o novo critério (versaoAmostra): registros antigos não
 // são contados na nova amostra.
+//
+// Notificação 📈 PISO ALTO (a partir de 2026-12-30, a pedido do Wesley,
+// sem mexer no 🔥): jogo pré-jogo das competições que o app analisa cujo
+// piso do intervalo de gols esperados (limite inferior do intervalo de
+// 95% que o app mostra) é >= 2,2. Aviso cerca de 6h antes do apito (ele
+// às vezes fica sem celular); acerto = pelo menos 1 gol; erro = 0-0.
+// Levantamento de 2026-12-29 (motor completo do app, point-in-time):
+// 97,3% (1.134/1.166, ~14,2/dia), base 95,4%.
+// Fidelidade: o worker replica a amostra do app (últimos 10 casa/fora na
+// mesma competição, mínimo 5, fallback rotulado só copa/continental) e a
+// fórmula do intervalo, mas usa lambdas de médias simples — sem ensemble,
+// ajuste de sorte (xG/PDO), força de adversário nem forma recente, que não
+// cabem no orçamento de subrequisições. Medido em 2026-12-30 contra o
+// motor do app em 73 jogos avaliáveis (28/12-02/01, mesma amostra):
+// viés do piso +0,01, erro absoluto médio 0,16, concordância no corte
+// 2,2 de 93,2% (4 falsos positivos, 1 falso negativo).
 
 const FSIGN_PADRAO = 'SW9D1eZo';
 const BASES_FEED = [
@@ -29,6 +45,10 @@ const VERSAO_DEDUPE = 'dedupe-evento-v1-2026-12-21';
 const MINUTO_MAXIMO_ENTRADA = 35;
 const TAMANHO_HISTORICO = 10;
 const MEDIA_MINIMA = 3.5;
+const VERSAO_GRAFICO = 'grafico-piso22-6h-v1-2026-12-30';
+const PISO_MINIMO_GRAFICO = 2.2;
+const JANELA_GRAFICO_MS = 6 * 60 * 60 * 1000; // avisar ~6h antes do apito
+const MAX_GRAFICO_POR_EXECUCAO = 8;
 
 export default {
   async scheduled(evento, env, ctx) {
@@ -45,9 +65,11 @@ export default {
       if (url.pathname === '/rodar') return json(await executarChecagem(env));
       if (url.pathname === '/debug') return await rotaDebug(env);
       return texto(
-        'Gol fire — checador da notificação 🔥\n' +
+        'Gol fire — checador das notificações 🔥 e 📈\n' +
         '🔥 placar 2 a 0 ou 0 a 2 até o minuto 35, com média histórica de ' +
         'gols dos dois times >= 3,5 (últimos 10 jogos de cada um).\n' +
+        '📈 piso do intervalo de gols esperados >= 2,2, aviso ~6h antes ' +
+        'do jogo; acerto = pelo menos 1 gol.\n' +
         'Rotas: /teste, /status, /rodar, /debug.'
       );
     } catch (e) {
@@ -77,6 +99,10 @@ function estadoZerado(preservado = {}) {
     versaoAmostra: VERSAO_AMOSTRA,
     registros: [],
     avaliacoes: [], // candidatos avaliados (entrou/fora), p/ auditoria
+    versaoGrafico: VERSAO_GRAFICO,
+    registrosGrafico: [], // amostra 📈, separada do 🔥
+    avaliacoesGrafico: [],
+    avaliadosGrafico: {}, // eventId -> epoch do apito (já avaliado, não repetir)
     aguardandoConfirmacao: {}, // 2-0/0-2 visto 1x, esperando confirmar na próxima checagem
     avaliados: {}, // eventId -> true (já avaliado, não repetir)
     versaoDedupe: VERSAO_DEDUPE,
@@ -119,6 +145,19 @@ function normalizarDedupe(estado) {
     estado.versaoDedupe = VERSAO_DEDUPE;
   }
   estado._duplicadosRemovidos = removidos;
+  // 📈: mesma rede de dedupe e re-semeadura dos avaliados.
+  estado.registrosGrafico = deduplicarPorEvento(estado.registrosGrafico || []);
+  estado.avaliacoesGrafico = Array.isArray(estado.avaliacoesGrafico) ? estado.avaliacoesGrafico : [];
+  estado.avaliadosGrafico = estado.avaliadosGrafico || {};
+  for (const r of estado.registrosGrafico) {
+    if (r.eventId && !(r.eventId in estado.avaliadosGrafico)) {
+      estado.avaliadosGrafico[r.eventId] = r.inicio || 0;
+    }
+  }
+  if (estado.versaoGrafico !== VERSAO_GRAFICO) {
+    estado.versaoGrafico = VERSAO_GRAFICO;
+    estado._migrouGrafico = true;
+  }
   return estado;
 }
 
@@ -153,6 +192,7 @@ async function salvarEstado(env, estado) {
   delete copia._resetouAmostra;
   delete copia._migrouDedupe;
   delete copia._duplicadosRemovidos;
+  delete copia._migrouGrafico;
   await env.ESTADO.put(CHAVE_ESTADO, JSON.stringify(copia));
 }
 
@@ -295,8 +335,9 @@ function derivarMinuto(status, minutoBruto, periodo, inicioEpoch) {
 async function listarJogos(env, estado, contador) {
   const jogosPorId = new Map();
   let algumSucesso = false;
-  // Ontem primeiro, hoje depois: o feed de hoje vence em duplicidade.
-  for (const dia of [-1, 0]) {
+  // Ontem, hoje e amanhã (o 📈 avalia ~6h antes, cruzando a meia-noite);
+  // o feed mais recente vence em duplicidade.
+  for (const dia of [-1, 0, 1]) {
     try {
       const corpo = await buscarFeed(env, estado, `f_1_${dia}_-3_en_1`, contador);
       algumSucesso = true;
@@ -421,6 +462,149 @@ async function avaliarMediaHistorica(env, estado, jogo, contador, limite) {
   };
 }
 
+// ---- 📈 piso do intervalo de gols esperados >= 2,2 ----
+// Competições cobertas = as mesmas do app: ligas seniores da lista +
+// feminino/base dinâmico (sem amistosos). Amostra igual à do app:
+// últimos 10 em casa (mandante) / fora (visitante) na mesma competição,
+// mínimo 5; fallback rotulado só copa/continental, completando até 10
+// com outras competições da mesma categoria. Lambdas de médias simples
+// e a mesma fórmula de intervalo do app (ver cabeçalho p/ fidelidade).
+const LIGAS_APP = [
+  { slug: 'uefa.champions', copa: true, teste: (c, b) => c === 'EUROPE' && b === 'Champions League' },
+  { slug: 'uefa.europa', copa: true, teste: (c, b) => c === 'EUROPE' && b === 'Europa League' },
+  { slug: 'uefa.europa.conf', copa: true, teste: (c, b) => c === 'EUROPE' && b === 'Conference League' },
+  { slug: 'conmebol.libertadores', copa: true, teste: (c, b) => c === 'SOUTH AMERICA' && b === 'Copa Libertadores' },
+  { slug: 'conmebol.sudamericana', copa: true, teste: (c, b) => c === 'SOUTH AMERICA' && b === 'Copa Sudamericana' },
+  { slug: 'bra.1', teste: (c, b) => c === 'BRAZIL' && (b === 'Serie A' || b.startsWith('Serie A ')) },
+  { slug: 'bra.2', teste: (c, b) => c === 'BRAZIL' && b === 'Serie B' },
+  { slug: 'eng.1', teste: (c, b) => c === 'ENGLAND' && b === 'Premier League' },
+  { slug: 'esp.1', teste: (c, b) => c === 'SPAIN' && b === 'LaLiga' },
+  { slug: 'ita.1', teste: (c, b) => c === 'ITALY' && b === 'Serie A' },
+  { slug: 'ger.1', teste: (c, b) => c === 'GERMANY' && b === 'Bundesliga' },
+  { slug: 'fra.1', teste: (c, b) => c === 'FRANCE' && b === 'Ligue 1' },
+  { slug: 'por.1', teste: (c, b) => c === 'PORTUGAL' && b === 'Liga Portugal' },
+  { slug: 'por.2', teste: (c, b) => c === 'PORTUGAL' && b === 'Liga Portugal 2' },
+  { slug: 'ksa.1', teste: (c, b) => c === 'SAUDI ARABIA' && b === 'Saudi Pro League' },
+  { slug: 'ksa.2', teste: (c, b) => c === 'SAUDI ARABIA' && b === 'Division 1' },
+  { slug: 'den.1', teste: (c, b) => c === 'DENMARK' && b === 'Superliga' },
+];
+const RE_FEMININO = /women|femin|femen|frauen|dames|vrouwen|kvinner|naisten|kobiet|ženy|femei|mulheres/i;
+const RE_FEMININO_NOMES = /^(WSL|NWSL|Damallsvenskan|Toppserien|Liga F|Frauen-Bundesliga|Eredivisie Vrouwen)$/i;
+const RE_BASE = /u1[5-9]|u2[0-3]|youth|junior|juvenil|primavera|copinha|sub-?\d|under-?\d|gambardella|revela[cç][aã]o/i;
+const RE_BASE_NOMES = /^(Premier League 2|Professional Development League|Torneo Proyeccion|Torneo Proyección)$/i;
+const RE_COPA = /cup|copa|coppa|coupe|pokal|beker|taça|taca|champions league|libertadores|sudamericana|europa league|conference league|world cup|european championship|\beuro\b|youth league|copinha|supercop|super cup|nations league/i;
+const RE_EXCLUIDO_SENIOR = /women|femin|femen|u1[5-9]|u2[0-3]|youth|reserve|junior/i;
+
+function dividirCompeticao(za) {
+  const i = String(za || '').indexOf(': ');
+  const pais = i >= 0 ? za.slice(0, i) : '';
+  let nome = i >= 0 ? za.slice(i + 2) : String(za || '');
+  const traco = nome.indexOf(' - ');
+  if (traco >= 0) nome = nome.slice(0, traco);
+  return [pais, nome.trim()];
+}
+function categoriaCompeticao(competicao, casa, visitante) {
+  const [, base] = dividirCompeticao(competicao);
+  if (RE_FEMININO.test(base) || RE_FEMININO_NOMES.test(base)) return 'feminino';
+  if (RE_BASE.test(base) || RE_BASE_NOMES.test(base)) return 'junior';
+  if (/\bWomen\b|\(W\)|\sW$/.test(casa || '') && /\bWomen\b|\(W\)|\sW$/.test(visitante || '')) return 'feminino';
+  if (/\bU1[5-9]\b|\bU2[0-3]\b/.test(casa || '') && /\bU1[5-9]\b|\bU2[0-3]\b/.test(visitante || '')) return 'junior';
+  return 'senior';
+}
+// Liga coberta do jogo, ou null. Espelha leagueForMatch do app.
+function ligaDoJogo(jogo) {
+  if (/friendly|amistoso/i.test(jogo.competicao)) return null;
+  const categoria = categoriaCompeticao(jogo.competicao, jogo.casa, jogo.visitante);
+  const [pais, base] = dividirCompeticao(jogo.competicao);
+  if (categoria !== 'senior') {
+    return {
+      slug: `wj:${categoria}:${pais}:${base}`, categoria,
+      copa: RE_COPA.test(base),
+      teste: (c, b) => c === pais && b === base,
+    };
+  }
+  const liga = LIGAS_APP.find((l) => l.teste(pais, base));
+  return liga ? { ...liga, categoria: 'senior' } : null;
+}
+function jogoNaLiga(resultado, liga) {
+  if (liga.categoria === 'senior' && RE_EXCLUIDO_SENIOR.test(resultado.competicao)) return false;
+  const [pais, base] = dividirCompeticao(resultado.competicao);
+  return liga.teste(pais, base);
+}
+function poolPermitido(resultado, categoria) {
+  if (/friendly|amistoso/i.test(resultado.competicao)) return false;
+  if (categoriaCompeticao(resultado.competicao, resultado.casa, resultado.visitante) !== categoria) return false;
+  if (categoria === 'senior' && /reserve/i.test(resultado.competicao)) return false;
+  return true;
+}
+// Amostra de um lado: últimos 10 no mando certo dentro da competição;
+// abaixo de 5 e copa/continental, completa até 10 (fallback rotulado).
+function amostraGrafico(resultados, timeId, mando, liga, eventIdAtual) {
+  const noMando = resultados.filter((j) =>
+    j.eventId !== eventIdAtual &&
+    (mando === 'casa' ? j.casaId === timeId : j.visitanteId === timeId));
+  const daLiga = noMando.filter((j) => jogoNaLiga(j, liga)).slice(0, 10);
+  if (daLiga.length >= 5 || !liga.copa) {
+    return { jogos: daLiga, daLiga: daLiga.length, fallback: 0 };
+  }
+  const outros = noMando
+    .filter((j) => !jogoNaLiga(j, liga) && poolPermitido(j, liga.categoria))
+    .slice(0, 10 - daLiga.length);
+  return { jogos: [...daLiga, ...outros], daLiga: daLiga.length, fallback: outros.length };
+}
+function estatisticasAmostra(jogos, timeId) {
+  const marcados = [], sofridos = [], totais = [];
+  for (const j of jogos) {
+    const emCasa = j.casaId === timeId;
+    const gf = emCasa ? j.golsCasa : j.golsVisitante;
+    const ga = emCasa ? j.golsVisitante : j.golsCasa;
+    marcados.push(gf); sofridos.push(ga); totais.push(gf + ga);
+  }
+  const media = (a) => a.reduce((s, v) => s + v, 0) / a.length;
+  const mu = media(totais);
+  const sdTotal = Math.round(Math.sqrt(totais.reduce((s, v) => s + (v - mu) ** 2, 0) / totais.length) * 100) / 100;
+  return { n: jogos.length, mediaMarcados: media(marcados), mediaSofridos: media(sofridos), sdTotal };
+}
+const arred2 = (v) => Math.round(v * 100) / 100;
+async function avaliarGrafico(env, estado, jogo, liga, contador, limite) {
+  const resultadosCasa = await buscarResultadosTime(env, estado, jogo.casaId, contador, limite);
+  const resultadosVisitante = await buscarResultadosTime(env, estado, jogo.visitanteId, contador, limite);
+  const amostraCasa = amostraGrafico(resultadosCasa, jogo.casaId, 'casa', liga, jogo.eventId);
+  const amostraVisitante = amostraGrafico(resultadosVisitante, jogo.visitanteId, 'fora', liga, jogo.eventId);
+  const base = {
+    amostraCasa: amostraCasa.jogos.length, amostraVisitante: amostraVisitante.jogos.length,
+    amostraCasaLiga: amostraCasa.daLiga, amostraVisitanteLiga: amostraVisitante.daLiga,
+    fallbackCasa: amostraCasa.fallback, fallbackVisitante: amostraVisitante.fallback,
+    historicoLido: resultadosCasa.length + resultadosVisitante.length,
+  };
+  if (amostraCasa.jogos.length < 5 || amostraVisitante.jogos.length < 5) {
+    return { ...base, avaliavel: false, entrou: false, piso: null, teto: null, mediaEsperada: null,
+      confianca: null, motivo: 'amostra abaixo do mínimo de 5 por equipe' };
+  }
+  const A = estatisticasAmostra(amostraCasa.jogos, jogo.casaId);
+  const B = estatisticasAmostra(amostraVisitante.jogos, jogo.visitanteId);
+  const lambdaCasa = Math.max(0.05, arred2((A.mediaMarcados + B.mediaSofridos) / 2));
+  const lambdaVisitante = Math.max(0.05, arred2((B.mediaMarcados + A.mediaSofridos) / 2));
+  const mediaEsperada = arred2(lambdaCasa + lambdaVisitante);
+  const erroPadrao = Math.sqrt(
+    (A.sdTotal ** 2) / Math.max(1, A.n) + (B.sdTotal ** 2) / Math.max(1, B.n)
+  ) / Math.SQRT2;
+  const piso = arred2(Math.max(0, mediaEsperada - 1.96 * erroPadrao));
+  const teto = arred2(mediaEsperada + 1.96 * erroPadrao);
+  // Confiança aproximada: mesma base do app, sem cobertura xG/bootstrap/Brier.
+  const sdMedio = (A.sdTotal + B.sdTotal) / 2;
+  const confianca = Math.round(Math.max(5, Math.min(97,
+    40 + Math.min(A.n, B.n) * 4 - Math.max(0, sdMedio - 1.2) * 12)));
+  return { ...base, avaliavel: true, piso, teto, mediaEsperada, confianca,
+    entrou: piso >= PISO_MINIMO_GRAFICO,
+    motivo: piso >= PISO_MINIMO_GRAFICO ? null : 'piso abaixo de 2,2' };
+}
+function formatarHorario(epochSegundos) {
+  const d = new Date(epochSegundos * 1000 - 3 * 60 * 60 * 1000);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${p(d.getUTCDate())}/${p(d.getUTCMonth() + 1)} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}`;
+}
+
 function ehCandidatoFogo(jogo) {
   return jogo.status === 2 &&
     ((jogo.golsCasa === 2 && jogo.golsVisitante === 0) ||
@@ -440,6 +624,9 @@ async function executarChecagem(env) {
     aguardandoConfirmacao: 0,
     avaliadosAgora: 0,
     novosFogo: 0,
+    candidatosGrafico: 0,
+    avaliadosGraficoAgora: 0,
+    novosGrafico: 0,
     avisosEnviados: 0,
   };
   const agora = Date.now();
@@ -609,12 +796,104 @@ async function executarChecagem(env) {
     }
   }
 
+
+  // 📈: resolve pendentes (acerto = pelo menos 1 gol; erro = 0-0).
+  for (const r of estado.registrosGrafico) {
+    if (r.resultado !== 'pendente') continue;
+    const jogo = porId.get(r.eventId);
+    if (jogo) {
+      r.placarAtual = `${jogo.golsCasa}-${jogo.golsVisitante}`;
+      if (jogo.status === 3) {
+        r.resultado = jogo.golsCasa + jogo.golsVisitante >= 1 ? 'acerto' : 'erro';
+      }
+    } else if (r.inicio && agora / 1000 - r.inicio > 4 * 60 * 60) {
+      r.resultado = 'encerrado — verificar placar final';
+    }
+  }
+
+  // 📈: avalia jogos pré-jogo que entram na janela de ~6h antes do apito
+  // (uma única vez por jogo; jogo já começado nunca entra retroativamente).
+  const candidatosGrafico = jogos
+    .filter((j) => j.status === 1 && j.inicio &&
+      j.inicio * 1000 - agora > 0 && j.inicio * 1000 - agora <= JANELA_GRAFICO_MS &&
+      !(j.eventId in estado.avaliadosGrafico))
+    .map((j) => ({ jogo: j, liga: ligaDoJogo(j) }))
+    .filter((c) => c.liga)
+    .sort((a, b) => a.jogo.inicio - b.jogo.inicio);
+  resumo.candidatosGrafico = candidatosGrafico.length;
+  let avaliadosGrafico = 0;
+  for (const { jogo, liga } of candidatosGrafico) {
+    if (avaliadosGrafico >= MAX_GRAFICO_POR_EXECUCAO || contador.n >= limiteBuscas) break;
+    avaliadosGrafico++;
+    let avaliacao = null;
+    try {
+      avaliacao = await avaliarGrafico(env, estado, jogo, liga, contador, limiteBuscas);
+    } catch (e) {
+      avaliacao = null; // falha de leitura: tenta de novo na próxima checagem
+    }
+    if (!avaliacao) continue;
+    estado.avaliadosGrafico[jogo.eventId] = jogo.inicio;
+    resumo.avaliadosGraficoAgora++;
+    estado.avaliacoesGrafico.push({
+      data: agoraISO(), eventId: jogo.eventId, competicao: jogo.competicao,
+      casa: jogo.casa, visitante: jogo.visitante, inicio: jogo.inicio,
+      piso: avaliacao.piso, teto: avaliacao.teto,
+      mediaEsperada: avaliacao.mediaEsperada, confianca: avaliacao.confianca,
+      amostraCasa: avaliacao.amostraCasa, amostraVisitante: avaliacao.amostraVisitante,
+      historicoLido: avaliacao.historicoLido,
+      entrou: avaliacao.entrou, motivo: avaliacao.motivo,
+    });
+    if (!avaliacao.entrou) continue;
+    if (estado.registrosGrafico.some((r) => r.eventId === jogo.eventId)) continue;
+    if (!(await reivindicarNotificacao(env, 'grafico-piso22', jogo.eventId))) continue;
+    estado.registrosGrafico.push({
+      criterio: 'grafico-piso22-6h',
+      versao: VERSAO_GRAFICO,
+      data: agoraISO(),
+      eventId: jogo.eventId,
+      competicao: jogo.competicao,
+      categoria: liga.categoria,
+      casa: jogo.casa,
+      visitante: jogo.visitante,
+      inicio: jogo.inicio,
+      piso: avaliacao.piso,
+      teto: avaliacao.teto,
+      mediaEsperada: avaliacao.mediaEsperada,
+      confianca: avaliacao.confianca,
+      amostraCasa: avaliacao.amostraCasa,
+      amostraVisitante: avaliacao.amostraVisitante,
+      amostraCasaLiga: avaliacao.amostraCasaLiga,
+      amostraVisitanteLiga: avaliacao.amostraVisitanteLiga,
+      fallbackCasa: avaliacao.fallbackCasa,
+      fallbackVisitante: avaliacao.fallbackVisitante,
+      resultado: 'pendente',
+      placarAtual: null,
+    });
+    resumo.novosGrafico++;
+    const mensagem =
+      '📈 PISO ALTO DE GOLS ESPERADOS\n' +
+      `${jogo.competicao} — ${jogo.casa} x ${jogo.visitante}\n` +
+      `Jogo ${formatarHorario(jogo.inicio)} (horário de Brasília)\n` +
+      `Gols esperados entre ${formatarMedia(avaliacao.piso)} e ${formatarMedia(avaliacao.teto)} ` +
+      `(média ${formatarMedia(avaliacao.mediaEsperada)})`;
+    try {
+      if (await enviarTelegram(env, estado, mensagem, contador)) resumo.avisosEnviados++;
+    } catch (e) {
+      console.log('falha ao avisar no Telegram', e && e.message);
+    }
+  }
+
   // Limpeza: avaliados de jogos fora do feed e tetos de segurança.
   for (const id of Object.keys(estado.avaliados)) {
     if (!porId.has(id)) delete estado.avaliados[id];
   }
   if (estado.avaliacoes.length > 300) estado.avaliacoes = estado.avaliacoes.slice(-300);
   if (estado.registros.length > 1000) estado.registros = estado.registros.slice(-1000);
+  for (const [id, inicio] of Object.entries(estado.avaliadosGrafico)) {
+    if (inicio && agora / 1000 - inicio > 48 * 60 * 60) delete estado.avaliadosGrafico[id];
+  }
+  if (estado.avaliacoesGrafico.length > 300) estado.avaliacoesGrafico = estado.avaliacoesGrafico.slice(-300);
+  if (estado.registrosGrafico.length > 2000) estado.registrosGrafico = estado.registrosGrafico.slice(-2000);
   const idsCache = Object.keys(estado.cacheTimes);
   if (idsCache.length > 400) {
     idsCache.sort((a, b) => (estado.cacheTimes[a].ts || 0) - (estado.cacheTimes[b].ts || 0));
@@ -626,6 +905,7 @@ async function executarChecagem(env) {
   await salvarEstado(env, estado);
   resumo.subrequisicoes = contador.n;
   resumo.totalRegistros = estado.registros.length;
+  resumo.totalRegistrosGrafico = estado.registrosGrafico.length;
   resumo.aguardandoConfirmacao = Object.keys(estado.aguardandoConfirmacao).length;
   return resumo;
 }
@@ -694,7 +974,7 @@ async function rotaDebug(env) {
 
 async function rotaStatus(env) {
   const estado = await carregarEstado(env);
-  if (estado._resetouAmostra || estado._migrouDedupe) {
+  if (estado._resetouAmostra || estado._migrouDedupe || estado._migrouGrafico) {
     await salvarEstado(env, estado); // grava o zero / a migração de dedupe
   }
   const contar = (filtro) => estado.registros.filter(filtro).length;
@@ -732,6 +1012,23 @@ async function rotaStatus(env) {
       anulados: contar((r) => String(r.resultado).startsWith('anulado')),
       encerradosSemConfirmar: contar((r) => r.resultado === 'encerrado — verificar placar final'),
     },
+    versaoGrafico: VERSAO_GRAFICO,
+    criterioGrafico: '📈 piso do intervalo de gols esperados >= 2,2 (competições do app; amostra ' +
+      'últimos 10 casa/fora na mesma competição, mínimo 5, fallback só copa/continental; lambdas de ' +
+      'médias simples, sem ensemble/xG — ver fidelidade no código), aviso ~6h antes do jogo; ' +
+      'acerto = pelo menos 1 gol; erro = 0-0',
+    totalRegistrosGrafico: estado.registrosGrafico.length,
+    grafico: {
+      total: estado.registrosGrafico.length,
+      acertos: estado.registrosGrafico.filter((r) => r.resultado === 'acerto').length,
+      erros: estado.registrosGrafico.filter((r) => r.resultado === 'erro').length,
+      pendentes: estado.registrosGrafico.filter((r) => r.resultado === 'pendente').length,
+      encerradosSemConfirmar: estado.registrosGrafico.filter(
+        (r) => r.resultado === 'encerrado — verificar placar final').length,
+    },
+    pendentesGrafico: estado.registrosGrafico.filter((r) => r.resultado === 'pendente'),
+    recentesGrafico: estado.registrosGrafico.slice(-30),
+    avaliacoesGraficoRecentes: estado.avaliacoesGrafico.slice(-30),
     pendentes: estado.registros.filter((r) => r.resultado === 'pendente').map(resumirRegistro),
     recentes: estado.registros.slice(-30).map(resumirRegistro),
     avaliacoesRecentes: estado.avaliacoes.slice(-30),
