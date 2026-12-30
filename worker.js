@@ -17,8 +17,17 @@
 // Notificação 📈 PISO ALTO (a partir de 2026-12-30, a pedido do Wesley,
 // sem mexer no 🔥): jogo pré-jogo das competições que o app analisa cujo
 // piso do intervalo de gols esperados (limite inferior do intervalo de
-// 95% que o app mostra) é >= 2,2. Aviso cerca de 6h antes do apito (ele
-// às vezes fica sem celular); acerto = pelo menos 1 gol; erro = 0-0.
+// 95% que o app mostra) é >= 2,2. Acerto = pelo menos 1 gol; erro = 0-0.
+// Aviso (decisão de 2026-12-30, substitui o aviso ~6h antes): LISTA DO
+// DIA — todo dia à 00:00 (America/Bahia) o checador avalia os jogos
+// pré-jogo das competições do app que começam nas próximas 24h e manda
+// UMA lista no Telegram, ordenada por horário (dia vazio também avisa).
+// A avaliação roda em lotes nas checagens de 2 min (orçamento de
+// subrequisições), então a lista sai minutos depois da meia-noite,
+// quando o último candidato é avaliado. Se o worker estiver fora do ar
+// à meia-noite, a lista do dia é montada assim que ele voltar, cobrindo
+// as próximas 24h a partir daí; jogo já começado nunca entra. A amostra
+// é a mesma da versão 6h (continuidade, sem zerar).
 // Levantamento de 2026-12-29 (motor completo do app, point-in-time):
 // 97,3% (1.134/1.166, ~14,2/dia), base 95,4%.
 // Fidelidade: o worker replica a amostra do app (últimos 10 casa/fora na
@@ -45,10 +54,10 @@ const VERSAO_DEDUPE = 'dedupe-evento-v1-2026-12-21';
 const MINUTO_MAXIMO_ENTRADA = 35;
 const TAMANHO_HISTORICO = 10;
 const MEDIA_MINIMA = 3.5;
-const VERSAO_GRAFICO = 'grafico-piso22-6h-v1-2026-12-30';
+const VERSAO_GRAFICO = 'grafico-piso22-lista24h-v2-2026-12-30';
 const PISO_MINIMO_GRAFICO = 2.2;
-const JANELA_GRAFICO_MS = 6 * 60 * 60 * 1000; // avisar ~6h antes do apito
-const MAX_GRAFICO_POR_EXECUCAO = 8;
+const JANELA_GRAFICO_MS = 24 * 60 * 60 * 1000; // lista do dia: próximas 24h
+const MAX_GRAFICO_POR_EXECUCAO = 14; // lote da lista do dia por checagem
 
 export default {
   async scheduled(evento, env, ctx) {
@@ -68,8 +77,8 @@ export default {
         'Gol fire — checador das notificações 🔥 e 📈\n' +
         '🔥 placar 2 a 0 ou 0 a 2 até o minuto 35, com média histórica de ' +
         'gols dos dois times >= 3,5 (últimos 10 jogos de cada um).\n' +
-        '📈 piso do intervalo de gols esperados >= 2,2, aviso ~6h antes ' +
-        'do jogo; acerto = pelo menos 1 gol.\n' +
+        '📈 piso do intervalo de gols esperados >= 2,2, lista do dia ' +
+        'à 00:00 com os jogos das próximas 24h; acerto = pelo menos 1 gol.\n' +
         'Rotas: /teste, /status, /rodar, /debug.'
       );
     } catch (e) {
@@ -103,6 +112,8 @@ function estadoZerado(preservado = {}) {
     registrosGrafico: [], // amostra 📈, separada do 🔥
     avaliacoesGrafico: [],
     avaliadosGrafico: {}, // eventId -> epoch do apito (já avaliado, não repetir)
+    listaGraficoPendente: preservado.listaGraficoPendente || null, // lista em montagem
+    ultimaListaGrafico: preservado.ultimaListaGrafico || null, // { dia, enviadaEm, ... }
     aguardandoConfirmacao: {}, // 2-0/0-2 visto 1x, esperando confirmar na próxima checagem
     avaliados: {}, // eventId -> true (já avaliado, não repetir)
     versaoDedupe: VERSAO_DEDUPE,
@@ -149,6 +160,8 @@ function normalizarDedupe(estado) {
   estado.registrosGrafico = deduplicarPorEvento(estado.registrosGrafico || []);
   estado.avaliacoesGrafico = Array.isArray(estado.avaliacoesGrafico) ? estado.avaliacoesGrafico : [];
   estado.avaliadosGrafico = estado.avaliadosGrafico || {};
+  estado.listaGraficoPendente = estado.listaGraficoPendente || null;
+  estado.ultimaListaGrafico = estado.ultimaListaGrafico || null;
   for (const r of estado.registrosGrafico) {
     if (r.eventId && !(r.eventId in estado.avaliadosGrafico)) {
       estado.avaliadosGrafico[r.eventId] = r.inicio || 0;
@@ -335,7 +348,7 @@ function derivarMinuto(status, minutoBruto, periodo, inicioEpoch) {
 async function listarJogos(env, estado, contador) {
   const jogosPorId = new Map();
   let algumSucesso = false;
-  // Ontem, hoje e amanhã (o 📈 avalia ~6h antes, cruzando a meia-noite);
+  // Ontem, hoje e amanhã (a lista 📈 cobre as próximas 24h);
   // o feed mais recente vence em duplicidade.
   for (const dia of [-1, 0, 1]) {
     try {
@@ -605,6 +618,64 @@ function formatarHorario(epochSegundos) {
   return `${p(d.getUTCDate())}/${p(d.getUTCMonth() + 1)} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}`;
 }
 
+// Dia civil em America/Bahia (UTC-3, sem horário de verão atualmente).
+function diaBahia(epochMs) {
+  const d = new Date(epochMs - 3 * 60 * 60 * 1000);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())}`;
+}
+function formatarDiaCurto(dia) {
+  const [, mes, d] = String(dia).split('-');
+  return `${d}/${mes}`;
+}
+// Claim da lista do dia: uma única lista por dia, mesmo com cron de 2 min
+// e /rodar manual. Claim velho (>30 min) sem lista registrada é tratado
+// como tentativa que morreu no meio e pode ser reivindicado de novo.
+async function reivindicarListaGrafico(env, dia) {
+  if (!env.ESTADO) return true;
+  const chave = `claim:grafico-lista:${dia}`;
+  try {
+    const existente = await env.ESTADO.get(chave);
+    if (existente) {
+      let quando = 0;
+      try { quando = JSON.parse(existente).quandoMs || 0; } catch (e) { /* segue */ }
+      if (Date.now() - quando < 30 * 60 * 1000) return false;
+    }
+    await env.ESTADO.put(chave, JSON.stringify({ dia, quandoMs: Date.now(), quando: agoraISO() }));
+    return true;
+  } catch (e) {
+    return true; // KV falhou: as guardas no estado ainda valem nesta execução
+  }
+}
+async function liberarClaimListaGrafico(env, dia) {
+  if (!env.ESTADO || !env.ESTADO.delete) return;
+  try { await env.ESTADO.delete(`claim:grafico-lista:${dia}`); } catch (e) { /* segue */ }
+}
+// Mensagens da lista do dia (quebra em partes sem perder jogos).
+function montarMensagensListaGrafico(lista) {
+  const cabecalho = `📈 LISTA DO DIA — ${formatarDiaCurto(lista.dia)} (piso ≥ 2,2)`;
+  const rodape = 'Acerto = pelo menos 1 gol; erro = 0-0.';
+  if (!lista.selecionados.length) {
+    return [cabecalho + '\nNenhum jogo com piso ≥ 2,2 nas próximas 24h.'];
+  }
+  const linhas = lista.selecionados.map((r) =>
+    `• ${formatarHorario(r.inicio)} — ${r.competicao}\n` +
+    `  ${r.casa} x ${r.visitante} — gols esperados ` +
+    `${formatarMedia(r.piso)}–${formatarMedia(r.teto)} (média ${formatarMedia(r.mediaEsperada)})`);
+  const mensagens = [];
+  let atual = `${cabecalho}\n${lista.selecionados.length} jogo(s) nas próximas 24h:`;
+  for (const linha of linhas) {
+    if ((atual + '\n' + linha).length > 3800) {
+      mensagens.push(atual);
+      atual = cabecalho + ' (continuação)';
+    }
+    atual += '\n' + linha;
+  }
+  atual += '\n' + rodape;
+  mensagens.push(atual);
+  return mensagens;
+}
+
 function ehCandidatoFogo(jogo) {
   return jogo.status === 2 &&
     ((jogo.golsCasa === 2 && jogo.golsVisitante === 0) ||
@@ -627,6 +698,9 @@ async function executarChecagem(env) {
     candidatosGrafico: 0,
     avaliadosGraficoAgora: 0,
     novosGrafico: 0,
+    listaGraficoDia: null,
+    listaGraficoEnviada: false,
+    listaGraficoTotal: null,
     avisosEnviados: 0,
   };
   const agora = Date.now();
@@ -811,75 +885,163 @@ async function executarChecagem(env) {
     }
   }
 
-  // 📈: avalia jogos pré-jogo que entram na janela de ~6h antes do apito
-  // (uma única vez por jogo; jogo já começado nunca entra retroativamente).
-  const candidatosGrafico = jogos
-    .filter((j) => j.status === 1 && j.inicio &&
-      j.inicio * 1000 - agora > 0 && j.inicio * 1000 - agora <= JANELA_GRAFICO_MS &&
-      !(j.eventId in estado.avaliadosGrafico))
-    .map((j) => ({ jogo: j, liga: ligaDoJogo(j) }))
-    .filter((c) => c.liga)
-    .sort((a, b) => a.jogo.inicio - b.jogo.inicio);
-  resumo.candidatosGrafico = candidatosGrafico.length;
-  let avaliadosGrafico = 0;
-  for (const { jogo, liga } of candidatosGrafico) {
-    if (avaliadosGrafico >= MAX_GRAFICO_POR_EXECUCAO || contador.n >= limiteBuscas) break;
-    avaliadosGrafico++;
-    let avaliacao = null;
-    try {
-      avaliacao = await avaliarGrafico(env, estado, jogo, liga, contador, limiteBuscas);
-    } catch (e) {
-      avaliacao = null; // falha de leitura: tenta de novo na próxima checagem
+  // 📈 LISTA DO DIA: à 00:00 (America/Bahia) monta a lista dos jogos
+  // pré-jogo das competições do app que começam nas próximas 24h e manda
+  // uma única mensagem ordenada por horário. A avaliação roda em lotes
+  // nas checagens de 2 min; a lista sai quando o último candidato é
+  // avaliado. Atraso (worker fora do ar à meia-noite): monta assim que
+  // voltar, cobrindo as próximas 24h a partir daí. Jogo já começado
+  // nunca entra; jogo já avaliado/notificado não entra de novo.
+  const hojeBahia = diaBahia(agora);
+  if (!estado.listaGraficoPendente &&
+      (!estado.ultimaListaGrafico || estado.ultimaListaGrafico.dia !== hojeBahia)) {
+    const candidatos = jogos
+      .filter((j) => j.status === 1 && j.inicio &&
+        j.inicio * 1000 - agora > 0 && j.inicio * 1000 - agora <= JANELA_GRAFICO_MS &&
+        !(j.eventId in estado.avaliadosGrafico) &&
+        !estado.registrosGrafico.some((r) => r.eventId === j.eventId))
+      .filter((j) => ligaDoJogo(j))
+      .sort((a, b) => a.inicio - b.inicio)
+      .map((j) => ({
+        eventId: j.eventId, competicao: j.competicao, casa: j.casa,
+        visitante: j.visitante, casaId: j.casaId, visitanteId: j.visitanteId,
+        inicio: j.inicio,
+      }));
+    estado.listaGraficoPendente = {
+      dia: hojeBahia,
+      criadaEm: agoraISO(),
+      janelaFim: Math.floor((agora + JANELA_GRAFICO_MS) / 1000),
+      totalCandidatos: candidatos.length,
+      pendentes: candidatos,
+      selecionados: [],
+    };
+  }
+  const lista = estado.listaGraficoPendente;
+  if (lista) {
+    resumo.listaGraficoDia = lista.dia;
+    resumo.candidatosGrafico = lista.totalCandidatos;
+    // Candidato que começou antes de ser avaliado sai da lista (nunca
+    // entra retroativamente), registrado na auditoria.
+    const aindaFuturos = [];
+    for (const candidato of lista.pendentes) {
+      const atual = porId.get(candidato.eventId);
+      const comecou = candidato.inicio * 1000 <= agora ||
+        (atual && atual.status !== 1);
+      if (comecou) {
+        estado.avaliadosGrafico[candidato.eventId] = candidato.inicio;
+        estado.avaliacoesGrafico.push({
+          data: agoraISO(), eventId: candidato.eventId,
+          competicao: candidato.competicao, casa: candidato.casa,
+          visitante: candidato.visitante, inicio: candidato.inicio,
+          piso: null, teto: null, mediaEsperada: null, confianca: null,
+          amostraCasa: null, amostraVisitante: null, historicoLido: 0,
+          entrou: false, motivo: 'começou antes da avaliação da lista',
+        });
+      } else {
+        aindaFuturos.push(candidato);
+      }
     }
-    if (!avaliacao) continue;
-    estado.avaliadosGrafico[jogo.eventId] = jogo.inicio;
-    resumo.avaliadosGraficoAgora++;
-    estado.avaliacoesGrafico.push({
-      data: agoraISO(), eventId: jogo.eventId, competicao: jogo.competicao,
-      casa: jogo.casa, visitante: jogo.visitante, inicio: jogo.inicio,
-      piso: avaliacao.piso, teto: avaliacao.teto,
-      mediaEsperada: avaliacao.mediaEsperada, confianca: avaliacao.confianca,
-      amostraCasa: avaliacao.amostraCasa, amostraVisitante: avaliacao.amostraVisitante,
-      historicoLido: avaliacao.historicoLido,
-      entrou: avaliacao.entrou, motivo: avaliacao.motivo,
-    });
-    if (!avaliacao.entrou) continue;
-    if (estado.registrosGrafico.some((r) => r.eventId === jogo.eventId)) continue;
-    if (!(await reivindicarNotificacao(env, 'grafico-piso22', jogo.eventId))) continue;
-    estado.registrosGrafico.push({
-      criterio: 'grafico-piso22-6h',
-      versao: VERSAO_GRAFICO,
-      data: agoraISO(),
-      eventId: jogo.eventId,
-      competicao: jogo.competicao,
-      categoria: liga.categoria,
-      casa: jogo.casa,
-      visitante: jogo.visitante,
-      inicio: jogo.inicio,
-      piso: avaliacao.piso,
-      teto: avaliacao.teto,
-      mediaEsperada: avaliacao.mediaEsperada,
-      confianca: avaliacao.confianca,
-      amostraCasa: avaliacao.amostraCasa,
-      amostraVisitante: avaliacao.amostraVisitante,
-      amostraCasaLiga: avaliacao.amostraCasaLiga,
-      amostraVisitanteLiga: avaliacao.amostraVisitanteLiga,
-      fallbackCasa: avaliacao.fallbackCasa,
-      fallbackVisitante: avaliacao.fallbackVisitante,
-      resultado: 'pendente',
-      placarAtual: null,
-    });
-    resumo.novosGrafico++;
-    const mensagem =
-      '📈 PISO ALTO DE GOLS ESPERADOS\n' +
-      `${jogo.competicao} — ${jogo.casa} x ${jogo.visitante}\n` +
-      `Jogo ${formatarHorario(jogo.inicio)} (horário de Brasília)\n` +
-      `Gols esperados entre ${formatarMedia(avaliacao.piso)} e ${formatarMedia(avaliacao.teto)} ` +
-      `(média ${formatarMedia(avaliacao.mediaEsperada)})`;
-    try {
-      if (await enviarTelegram(env, estado, mensagem, contador)) resumo.avisosEnviados++;
-    } catch (e) {
-      console.log('falha ao avisar no Telegram', e && e.message);
+    lista.pendentes = aindaFuturos;
+    // Avalia em lote, mais cedo primeiro, dentro do orçamento.
+    let avaliadosGrafico = 0;
+    const restantes = [];
+    for (const candidato of lista.pendentes) {
+      if (avaliadosGrafico >= MAX_GRAFICO_POR_EXECUCAO || contador.n >= limiteBuscas) {
+        restantes.push(candidato);
+        continue;
+      }
+      const liga = ligaDoJogo(candidato);
+      if (!liga) {
+        estado.avaliadosGrafico[candidato.eventId] = candidato.inicio;
+        continue;
+      }
+      avaliadosGrafico++;
+      let avaliacao = null;
+      try {
+        avaliacao = await avaliarGrafico(env, estado, candidato, liga, contador, limiteBuscas);
+      } catch (e) {
+        avaliacao = null; // falha de leitura: tenta de novo na próxima checagem
+      }
+      if (!avaliacao) {
+        restantes.push(candidato);
+        continue;
+      }
+      estado.avaliadosGrafico[candidato.eventId] = candidato.inicio;
+      resumo.avaliadosGraficoAgora++;
+      estado.avaliacoesGrafico.push({
+        data: agoraISO(), eventId: candidato.eventId, competicao: candidato.competicao,
+        casa: candidato.casa, visitante: candidato.visitante, inicio: candidato.inicio,
+        piso: avaliacao.piso, teto: avaliacao.teto,
+        mediaEsperada: avaliacao.mediaEsperada, confianca: avaliacao.confianca,
+        amostraCasa: avaliacao.amostraCasa, amostraVisitante: avaliacao.amostraVisitante,
+        historicoLido: avaliacao.historicoLido,
+        entrou: avaliacao.entrou, motivo: avaliacao.motivo,
+      });
+      if (!avaliacao.entrou) continue;
+      if (estado.registrosGrafico.some((r) => r.eventId === candidato.eventId)) continue;
+      if (!(await reivindicarNotificacao(env, 'grafico-piso22', candidato.eventId))) continue;
+      const registro = {
+        criterio: 'grafico-piso22-lista24h',
+        versao: VERSAO_GRAFICO,
+        data: agoraISO(),
+        eventId: candidato.eventId,
+        competicao: candidato.competicao,
+        categoria: liga.categoria,
+        casa: candidato.casa,
+        visitante: candidato.visitante,
+        inicio: candidato.inicio,
+        piso: avaliacao.piso,
+        teto: avaliacao.teto,
+        mediaEsperada: avaliacao.mediaEsperada,
+        confianca: avaliacao.confianca,
+        amostraCasa: avaliacao.amostraCasa,
+        amostraVisitante: avaliacao.amostraVisitante,
+        amostraCasaLiga: avaliacao.amostraCasaLiga,
+        amostraVisitanteLiga: avaliacao.amostraVisitanteLiga,
+        fallbackCasa: avaliacao.fallbackCasa,
+        fallbackVisitante: avaliacao.fallbackVisitante,
+        resultado: 'pendente',
+        placarAtual: null,
+      };
+      estado.registrosGrafico.push(registro);
+      lista.selecionados.push(registro);
+      resumo.novosGrafico++;
+    }
+    lista.pendentes = restantes;
+    lista.selecionados.sort((a, b) => a.inicio - b.inicio);
+    // Lista completa: claim do dia e envio único (dia vazio também avisa).
+    if (!lista.pendentes.length) {
+      if (await reivindicarListaGrafico(env, lista.dia)) {
+        let enviouTudo = true;
+        for (const mensagem of montarMensagensListaGrafico(lista)) {
+          try {
+            if (await enviarTelegram(env, estado, mensagem, contador)) {
+              resumo.avisosEnviados++;
+            } else {
+              enviouTudo = false;
+            }
+          } catch (e) {
+            enviouTudo = false;
+            console.log('falha ao enviar lista 📈 no Telegram', e && e.message);
+          }
+        }
+        if (enviouTudo) {
+          estado.ultimaListaGrafico = {
+            dia: lista.dia,
+            enviadaEm: agoraISO(),
+            totalJogos: lista.selecionados.length,
+            totalCandidatos: lista.totalCandidatos,
+            janelaFim: lista.janelaFim,
+          };
+          estado.listaGraficoPendente = null;
+          resumo.listaGraficoEnviada = true;
+          resumo.listaGraficoTotal = lista.selecionados.length;
+        } else {
+          // Não marcou como enviada: libera o claim e tenta de novo na
+          // próxima checagem, sem reavaliar nem duplicar registros.
+          await liberarClaimListaGrafico(env, lista.dia);
+        }
+      }
     }
   }
 
@@ -1015,8 +1177,17 @@ async function rotaStatus(env) {
     versaoGrafico: VERSAO_GRAFICO,
     criterioGrafico: '📈 piso do intervalo de gols esperados >= 2,2 (competições do app; amostra ' +
       'últimos 10 casa/fora na mesma competição, mínimo 5, fallback só copa/continental; lambdas de ' +
-      'médias simples, sem ensemble/xG — ver fidelidade no código), aviso ~6h antes do jogo; ' +
+      'médias simples, sem ensemble/xG — ver fidelidade no código), lista do dia à 00:00 ' +
+      '(America/Bahia) com os jogos das próximas 24h, amostra contínua desde a versão 6h; ' +
       'acerto = pelo menos 1 gol; erro = 0-0',
+    ultimaListaGrafico: estado.ultimaListaGrafico || null,
+    listaGraficoPendente: estado.listaGraficoPendente ? {
+      dia: estado.listaGraficoPendente.dia,
+      criadaEm: estado.listaGraficoPendente.criadaEm,
+      totalCandidatos: estado.listaGraficoPendente.totalCandidatos,
+      restantes: estado.listaGraficoPendente.pendentes.length,
+      selecionados: estado.listaGraficoPendente.selecionados.length,
+    } : null,
     totalRegistrosGrafico: estado.registrosGrafico.length,
     grafico: {
       total: estado.registrosGrafico.length,
